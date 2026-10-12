@@ -42,6 +42,8 @@ recipe (smart resurrect); `kill` is the only permanent op.
 |-----|--------|
 | `<leader>tw` | Workspace switcher (one float attaches to a multi-window session) |
 | `<leader>tN` | New named workspace |
+| `<leader>tW` | **New window in the active workspace** (shell) — how a workspace gets populated |
+| `<leader>tC` | **New window in the active workspace** (prompt for command) |
 | `<leader>tK` | Kill workspace (rigid — all member processes + journal entry) |
 
 Terminal groups for long-running sets (make watch / agents / logs). Terminal-instance
