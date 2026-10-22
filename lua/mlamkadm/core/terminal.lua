@@ -120,6 +120,53 @@ local function get_term_by_key(key)
     return nil
 end
 
+--- Is this command a plain interactive shell? Shells are NOT singletons by
+--- command: each is its own instance with a stable, readable `shell-N` key
+--- (instead of junk like `bin-zsh-4` derived from /bin/zsh).
+local function is_shell_cmd(cmd)
+    if not cmd or cmd == "" then
+        return false
+    end
+    if cmd == vim.o.shell then
+        return true
+    end
+    -- Only a BARE shell counts (single token, no args): `bash -c '...'` is a
+    -- command, not an interactive shell, and must keep its command identity.
+    local base = cmd:match("^(%S+)$")
+    if not base then
+        return false
+    end
+    base = base:match("([^/]+)$") or base
+    return base == "zsh" or base == "bash" or base == "sh" or base == "fish" or base == "ksh"
+end
+
+--- Smallest unused `shell-N` key.
+local function next_shell_key()
+    local used = {}
+    for _, t in pairs(terminals) do
+        local n = t.key and t.key:match("^shell%-(%d+)$")
+        if n then
+            used[tonumber(n)] = true
+        end
+    end
+    local i = 1
+    while used[i] do
+        i = i + 1
+    end
+    return "shell-" .. i
+end
+
+--- Most recently used shell instance (toggle(shell) focuses it).
+local function newest_shell_term()
+    local best = nil
+    for _, t in pairs(terminals) do
+        if t.key and t.key:match("^shell%-(%d+)$") and (not best or t.id > best.id) then
+            best = t
+        end
+    end
+    return best
+end
+
 --- Old get_term_by_cmd: first registry entry whose cmd matches exactly.
 --- toggle() falls back to this so singleton toggles re-use new_term
 --- instances of the same command (old semantics — no duplicate spawns).
@@ -316,7 +363,7 @@ local function prepare_term(term)
     )
     vim.api.nvim_buf_set_keymap(term.buf, "t", "<C-Esc>", [[<C-\><C-n>]], map_opts)
 
-    local sess, created = W.ensure_terminal(term.key, term.cmd, term.opts.cwd)
+    local sess, created = W.ensure_terminal(term.key, term.cmd, term.opts.cwd, term.recipe)
     if not sess then
         vim.notify("failed to start terminal '" .. term.key .. "'", vim.log.levels.ERROR)
         return false
@@ -324,7 +371,9 @@ local function prepare_term(term)
     term.session = sess
     -- Respawned ⇒ the previous contents are gone from the daemon; the attach
     -- will seed the on-disk scrollback snapshot (history across a reboot).
-    term._respawned = created
+    -- Preserve the flag if restore_session already respawned this instance
+    -- (the session then exists here, so `created` is false).
+    term._respawned = created or term._respawned == true
     return true
 end
 
@@ -333,7 +382,10 @@ end
 local function launch_attach(term)
     local id = term.id
     local key = term.key
-    return vim.fn.termopen(W.attach_cmd(term.session, { respawned = term._respawned }), {
+    -- Consume the respawn flag: the snapshot is seeded into this attach.
+    local respawned = term._respawned == true
+    term._respawned = false
+    return vim.fn.termopen(W.attach_cmd(term.session, { respawned = respawned }), {
         on_exit = function(_job_id, _code, _event)
             local t = terminals[id]
             if not t then
@@ -382,9 +434,13 @@ function M.create_term(cmd, opts)
     local id = next_id
     next_id = next_id + 1
 
-    local key = opts.key or W._safe_window_name(cmd or "term")
-    -- New instances (not singleton toggles) get a unique key.
-    if opts.unique then
+    local key = opts.key
+    if not key then
+        key = is_shell_cmd(cmd) and next_shell_key() or W._safe_window_name(cmd or "term")
+    end
+    -- New non-shell instances (not singleton toggles) get a unique key; shell
+    -- keys are already unique by construction (shell-N).
+    if opts.unique and not key:match("^shell%-(%d+)$") then
         key = key .. "-" .. id
     end
 
@@ -392,6 +448,9 @@ function M.create_term(cmd, opts)
         id = id,
         key = key,
         cmd = cmd or vim.o.shell,
+        -- recipe: what to actually run on respawn (the real last command,
+        -- captured by the shell hook). Falls back to the launch cmd.
+        recipe = opts.recipe,
         opts = opts,
         session = opts.session or W.terminal_session_name(key),
         buf = nil,
@@ -412,12 +471,18 @@ function M.toggle(id_or_cmd, opts, stay_normal)
     if type(id_or_cmd) == "number" then
         term = terminals[id_or_cmd]
     else
-        -- Singleton: by key first, then by exact cmd (old get_term_by_cmd —
-        -- new_term instances of the same cmd are re-used, not duplicated).
-        local key = opts.key or W._safe_window_name(id_or_cmd)
-        term = get_term_by_key(key) or get_term_by_cmd(id_or_cmd)
+        -- Lookup order: explicit key, else the newest SHELL instance (shells
+        -- are per-instance, not per-command), else singleton by key then by
+        -- exact cmd (old get_term_by_cmd semantics).
+        if opts.key then
+            term = get_term_by_key(opts.key)
+        elseif is_shell_cmd(id_or_cmd) then
+            term = newest_shell_term()
+        else
+            term = get_term_by_key(W._safe_window_name(id_or_cmd)) or get_term_by_cmd(id_or_cmd)
+        end
         if not term then
-            term = M.create_term(id_or_cmd, vim.tbl_deep_extend("force", { key = key }, opts))
+            term = M.create_term(id_or_cmd, opts)
         end
     end
 
@@ -1008,9 +1073,19 @@ function M.save_session()
     -- Upsert the current registry into the journal; untouched entries keep
     -- their recipes (that's the resurrect for instances not yet re-opened).
     for _, term in pairs(terminals) do
+        -- The real command the user last ran in this instance (published by
+        -- modules/11-tmux-lastcmd.zsh) becomes the resurrect recipe, so a
+        -- terminal that was running `pi` comes back running `pi`.
+        if term.session then
+            local live = W.last_cmd_of(term.session)
+            if live then
+                term.recipe = live
+            end
+        end
         W.upsert_terminal({
             key = term.key,
             cmd = term.cmd,
+            recipe = term.recipe,
             session = term.session,
             cwd = term.opts.cwd,
             position = term.opts.position,
@@ -1033,12 +1108,13 @@ function M.restore_session()
     end
 
     local entries = W.journal_terminals()
-    local first_id = nil
+    local first_id, first_open_id = nil, nil
     for _, rec in ipairs(entries) do
         if rec.key and rec.key ~= "" and not seen[rec.key] then
             local term = M.create_term(rec.cmd, {
                 key = rec.key,
                 session = rec.session,
+                recipe = rec.recipe,
                 cwd = rec.cwd,
                 position = rec.position,
                 title = rec.title,
@@ -1047,22 +1123,28 @@ function M.restore_session()
             if not first_id then
                 first_id = term.id
             end
-        end
-    end
-
-    -- Re-open ONE terminal: the last-active one (or the first restored /
-    -- single `is_open` entry as fallback). The rest stay in the registry so
-    -- <C-j>/<C-k> cycles to them — the old "only one comes back" contract.
-    local open_key = W.last_active_terminal()
-    if not open_key then
-        for _, rec in ipairs(entries) do
-            if rec.is_open and rec.key and rec.key ~= "" then
-                open_key = rec.key
-                break
+            -- Smart resurrect: EVERY registered terminal comes back — the
+            -- session is ensured here (respawn replays the real last command
+            -- captured by the shell hook), not lazily on first toggle. This
+            -- is the whole-set restore the old module documented but never
+            -- delivered ("ALL terminals come back on restart").
+            local sess, created = W.ensure_terminal(term.key, term.cmd, term.opts.cwd, term.recipe)
+            if sess then
+                term.session = sess
+                -- Remember that this instance's contents were (re)created so
+                -- the first attach seeds the on-disk scrollback snapshot.
+                term._respawned = created
+            end
+            if rec.is_open and not first_open_id then
+                first_open_id = term.id
             end
         end
     end
 
+    -- One float is visible (the last-active, else the first that was open,
+    -- else the first restored); the rest are live in the registry and cycle
+    -- with <C-j>/<C-k>.
+    local open_key = W.last_active_terminal()
     local open_id = nil
     if open_key then
         local t = get_term_by_key(open_key)
@@ -1070,8 +1152,8 @@ function M.restore_session()
             open_id = t.id
         end
     end
-    if not open_id and first_id then
-        open_id = first_id
+    if not open_id then
+        open_id = first_open_id or first_id
     end
 
     if open_id then

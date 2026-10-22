@@ -221,16 +221,20 @@ local function create_session(sess, first)
 end
 
 --- List windows of a session (live truth). Each entry:
---- { index, name, active, cmd, cwd }
+--- { index, name, active, cmd, cwd, last_cmd }
+--- `last_cmd` is the last command line published by the shell hook
+--- (@last_cmd, set by modules/11-tmux-lastcmd.zsh) — the real thing that was
+--- run, with args, which is what resurrect should replay.
 function tmux.windows(sess)
-    local fmt = "#{window_index}|||#{window_name}|||#{window_active}|||#{pane_start_command}|||#{pane_current_path}"
+    local fmt =
+        "#{window_index}|||#{window_name}|||#{window_active}|||#{pane_start_command}|||#{pane_current_path}|||#{@last_cmd}"
     local r = run({ "tmux", "list-windows", "-t", "=" .. sess, "-F", fmt })
     if not r.ok then
         return {}
     end
     local out = {}
     for _, line in ipairs(lines_of(r.out)) do
-        local index, name, active, cmd, cwd = line:match("^(.-)|||(.-)|||(.-)|||(.-)|||(.-)$")
+        local index, name, active, cmd, cwd, last = line:match("^(.-)|||(.-)|||(.-)|||(.-)|||(.-)|||(.*)$")
         if index then
             table.insert(out, {
                 index = tonumber(index) or 0,
@@ -238,6 +242,7 @@ function tmux.windows(sess)
                 active = active == "1",
                 cmd = trim(cmd),
                 cwd = trim(cwd),
+                last_cmd = trim(last or ""),
             })
         end
     end
@@ -540,8 +545,8 @@ end
 -- ----------------------------------------------------------------------------
 -- Live-sync: the journal's terms mirror what tmux is actually running
 -- ----------------------------------------------------------------------------
---- Rebuild ws.terms from the live session windows (name/cmd/cwd). Dead
---- sessions keep their saved terms — that IS the resurrect recipe.
+--- Rebuild ws.terms from the live session windows (name/cmd/cwd/recipe).
+--- Dead sessions keep their saved terms — that IS the resurrect recipe.
 --- NOTE: tmux emits pane_start_command shell-quoted when it contains
 --- spaces (e.g. '"sleep 400"'), so strip the wrapping pair before storing —
 --- otherwise the respawn would run `sh -c '"sleep 400"'` and die instantly.
@@ -555,13 +560,30 @@ local function sync_terms(ws)
         if cmd ~= "" then
             cmd = cmd:match('^"(.*)"$') or cmd
         end
+        local recipe = w.last_cmd
+        if recipe ~= "" then
+            recipe = recipe:match('^"(.*)"$') or recipe
+        end
         table.insert(terms, {
             name = w.name,
             cmd = (cmd ~= "" and cmd) or vim.o.shell,
             cwd = (w.cwd ~= "" and w.cwd) or vim.fn.getcwd(),
+            recipe = (recipe ~= "" and recipe) or nil,
         })
     end
     ws.terms = terms
+end
+
+--- The last command line published by the shell hook for a session's panes
+--- (nil when the hook is absent / nothing ran yet). This is what resurrect
+--- replays: the real command + args, not the launch command.
+function M.last_cmd_of(sess)
+    for _, w in ipairs(tmux.windows(sess)) do
+        if w.last_cmd ~= "" then
+            return (w.last_cmd:match('^"(.*)"$') or w.last_cmd)
+        end
+    end
+    return nil
 end
 
 --- Persist current truth: sync every live workspace from tmux, then write.
@@ -603,11 +625,11 @@ function M.ensure(name)
             create_session(ws.session, {
                 name = first.name,
                 cwd = first.cwd,
-                cmd = first.cmd,
+                cmd = first.recipe or first.cmd,
             })
             for i = 2, #ws.terms do
                 local t = ws.terms[i]
-                create_window(ws.session, t.name, t.cwd, t.cmd)
+                create_window(ws.session, t.name, t.cwd, t.recipe or t.cmd)
             end
         else
             create_session(ws.session) -- locked "main" shell window
@@ -879,10 +901,18 @@ end
 --- the session name and whether it had to be (re)created — the caller uses
 --- that to seed the on-disk scrollback snapshot exactly when the previous
 --- contents are gone.
-function M.ensure_terminal(key, cmd, cwd)
+-- @param recipe string|nil the command to actually run on respawn (the last
+--- thing the user ran, shell-hook captured); falls back to `cmd`.
+function M.ensure_terminal(key, cmd, cwd, recipe)
     local sess = M.terminal_session_name(key)
     if not tmux.session_exists(sess) then
-        if not create_session(sess, { name = "main", cwd = cwd or vim.fn.getcwd(), cmd = cmd }) then
+        if
+            not create_session(sess, {
+                name = "main",
+                cwd = cwd or vim.fn.getcwd(),
+                cmd = recipe or cmd,
+            })
+        then
             return nil, false
         end
         return sess, true
