@@ -313,4 +313,36 @@ function M.cleanup_temp_session()
     end
 end
 
+--- Current auto-session info (name + age) for the statusline widget.
+--- Returns nil when no session is active. Never throws.
+function M.current_session_info()
+    local path = vim.v.this_session
+    if not path or path == "" then
+        return nil
+    end
+    local name = vim.fn.fnamemodify(path, ":t:r")
+    name = name:gsub("%%(%x%x)", function(h)
+        return string.char(tonumber(h, 16))
+    end)
+    name = vim.fn.fnamemodify(name, ":t")
+    if name == "" then
+        return nil
+    end
+    local age = ""
+    local ok, st = pcall(vim.uv.fs_stat, path)
+    if ok and st then
+        local mins = math.floor((os.time() - st.mtime.sec) / 60)
+        if mins < 1 then
+            age = "now"
+        elseif mins < 60 then
+            age = mins .. "m"
+        elseif mins < 1440 then
+            age = math.floor(mins / 60) .. "h"
+        else
+            age = math.floor(mins / 1440) .. "d"
+        end
+    end
+    return { name = name, path = path, age = age }
+end
+
 return M

@@ -41,8 +41,9 @@ vim.opt.incsearch = true
 
 vim.opt.backspace = "indent,eol,start"
 
--- Session options (terminal omitted: the tmux workspace daemon owns
--- CLI persistence now)
+-- Session options. Terminal buffers are intentionally NOT persisted: native
+-- terminals cannot outlive their owning process; recipes are restored by
+-- mlamkadm.core.terminal instead.
 vim.opt.sessionoptions = "blank,buffers,curdir,folds,help,tabpages,winsize,winpos,localoptions"
 
 -- Example using a list of specs with the default options

@@ -83,46 +83,25 @@ return {
             end
         end
 
-        -- ── Terminal widget: live workspace session count (async) ────────────
-        -- Terminals live as tmux workspace sessions in the daemon (they
-        -- persist across nvim), so the widget counts live namespace sessions,
-        -- not just nvim's in-memory floats. `tmux list-sessions` runs async
-        -- to avoid blocking statusline render.
-        local ws_live = 0
-        local ws_busy = false
-
-        local function refresh_workspaces()
-            if ws_busy or vim.fn.executable("tmux") ~= 1 then
-                return
-            end
-            ws_busy = true
-            vim.system({ "tmux", "list-sessions", "-F", "#{session_name}" }, { text = true }, function(out)
-                ws_busy = false
-                local live = 0
-                for line in (out.stdout or ""):gmatch("[^\r\n]+") do
-                    if vim.startswith(line, "nvim-") then
-                        live = live + 1
-                    end
-                end
-                if live ~= ws_live then
-                    ws_live = live
-                    pcall(vim.cmd, "redrawstatus")
-                end
-            end)
-        end
-
+        -- ── Terminal widget: managed terminal instances (in-process) ───────
+        -- Terminals are native Neovim buffers owned by this session; the
+        -- widget counts them synchronously (no daemon, no async shell-out).
         local function terminal_status()
-            refresh_workspaces()
-            if ws_live > 0 then
-                return u(0x25cf) .. " " .. ws_live -- ● n live workspace sessions
-            end
-            -- fallback: windows of the active workspace
             local ok, term = pcall(require, "mlamkadm.core.terminal")
-            local n = ok and #term.list_terminals() or 0
-            if n > 0 then
-                return u(0x25cb) .. " " .. n
+            if not ok then
+                return ""
             end
-            return ""
+            local terms = term.list_terminals()
+            local live = 0
+            for _, t in ipairs(terms) do
+                if t.alive then
+                    live = live + 1
+                end
+            end
+            if live == 0 then
+                return ""
+            end
+            return u(0x25cf) .. " " .. live
         end
 
         -- Click toggles the last-active terminal (matches <C-t>, which is
@@ -294,11 +273,10 @@ return {
         -- Keep the bar honest: session save/load, cwd changes, window switches
         local group = vim.api.nvim_create_augroup("LualineRefresh", { clear = true })
         vim.api.nvim_create_autocmd(
-            { "SessionLoadPost", "SessionWritePost", "DirChanged", "VimEnter", "WinEnter", "BufWritePost" },
+            { "SessionLoadPost", "SessionWritePost", "DirChanged", "VimEnter", "WinEnter", "BufWritePost", "TermOpen" },
             {
                 group = group,
                 callback = function()
-                    refresh_workspaces()
                     vim.cmd("redrawstatus")
                 end,
                 desc = "Refresh statusline on session/terminal/window changes",

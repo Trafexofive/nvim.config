@@ -1,8 +1,7 @@
 -- /lua/mlamkadm/core/title.lua
--- Window title reflects the auto-session project (CWD) name.
--- For a workspace terminal buffer the running command is the attach job
--- (`sh -c 'exec env -u TMUX tmux attach-session …'` — long/ugly), so we show
--- just "project · ws" instead of "project · <cmd>".
+-- Window title reflects the auto-session project (CWD) name. For a managed
+-- terminal buffer we also show the terminal identity (workspace · key) so a
+-- float is identifiable from the terminal emulator's title bar.
 
 local M = {}
 
@@ -15,31 +14,22 @@ local function project_name()
     return name
 end
 
--- True when the buffer is a terminal attached to the tmux workspace daemon.
-local function is_workspace_terminal(buf)
+local function terminal_identity(buf)
     if vim.bo[buf].buftype ~= "terminal" then
-        return false
+        return nil, nil
     end
-    local job = vim.b[buf].terminal_job_id
-    if not job or job <= 0 then
-        return false
-    end
-    local ok, info = pcall(vim.api.nvim_get_chan_info, job)
-    if not ok or not info or not info.argv then
-        return false
-    end
-    for _, a in ipairs(info.argv) do
-        if type(a) == "string" and a:find("tmux", 1, true) then
-            return true
-        end
-    end
-    return false
+    return vim.b[buf].mlamkadm_term_key, vim.b[buf].mlamkadm_term_ws
 end
 
 local function refresh_title()
     local buf = vim.api.nvim_get_current_buf()
-    if is_workspace_terminal(buf) then
-        vim.o.titlestring = project_name() .. " · ws"
+    local key, ws = terminal_identity(buf)
+    if key then
+        local label = project_name() .. " · "
+        if ws and ws ~= "" then
+            label = label .. ws .. " · "
+        end
+        vim.o.titlestring = label .. key
     else
         vim.o.titlestring = project_name() .. " · %t%m"
     end
@@ -54,7 +44,7 @@ function M.setup()
     vim.api.nvim_create_autocmd({ "BufEnter", "DirChanged" }, {
         group = group,
         callback = refresh_title,
-        desc = "Refresh window title (workspace-aware)",
+        desc = "Refresh window title (terminal-aware)",
     })
 end
 

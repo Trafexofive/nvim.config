@@ -16,39 +16,42 @@ Leader key: `Space`. `Mod` below = Super (niri). Terminal cycling uses `<C-j>/<C
 | `n` / `N` | Next/Prev search match (centered) |
 | `<C-Tab>` | Switch to last buffer |
 
-## 🖥️ Terminal (tmux daemon — old UX, restored)
+## 🖥️ Terminal (native Neovim terminals — no tmux)
 | Key | Action |
 |-----|--------|
-| `<C-t>` | Strict toggle of the LAST-ACTIVE terminal — hides the window only; buffer, client and process keep running |
+| `<C-t>` | Strict toggle of the LAST-ACTIVE terminal — hides the window only; the buffer + process keep running |
 | `<C-j>` / `<C-k>` | Cycle live terminals (wraps; never drops the popup) |
-| `<C-n>` | New terminal instance (own daemon session; hides current first) |
-| `<C-d>` | Kill current terminal → pull up the next live one (SIGTERM→SIGKILL group teardown; nothing resurrects) |
-| `<C-Esc>` (term mode) | Exit terminal mode |
+| `<C-n>` | New terminal instance |
+| `<C-d>` | Kill current terminal → pull up the next live one (SIGTERM→grace→SIGKILL on the process group) |
+| `<C-d>` / `<C-u>` | **Inside a terminal buffer (normal mode): native half-page scroll** |
+| `<C-Esc>` (term mode) | Exit terminal mode — normal mode then gives you hjkl, w/b, gg/G, search (/), and visual select/yank (v/y) |
 | `<leader>tz` | Open the project's PRIMARY terminal (strict toggle, never cycles) |
 | `<leader>tn` | New terminal instance |
 | `<leader>ts` | Switch terminal (telescope) |
 | `<leader>tt` | TUI registry (singleton per command — one lazygit per project, forever) |
-| `<leader>nt` | New buffer with plain terminal (raw nvim terminal, no daemon) |
-| `<leader>jX` | lazygit / lazydocker / btop / yazi / glow etc. — daemon-backed singletons, survive restarts |
+| `<leader>jX` | lazygit / lazydocker / btop / yazi / glow etc. — singletons |
 
-Each terminal instance = its own headless tmux session (`nvim-<proj>-<hash>-term-<key>`).
-Hide ≠ kill: the process keeps running; re-open reattaches the same buffer/instance.
-Scrollback is replayed into a fresh attach buffer, so **history survives detach and
-nvim restarts** (scroll up and it's there). Dead instances respawn from the journal
-recipe (smart resurrect); `kill` is the only permanent op.
+Each instance is a genuine Neovim terminal buffer (termopen) with 100k lines of
+scrollback. Normal mode behaves like any other buffer — that is the whole point.
+Hide ≠ kill: the process keeps running while Neovim lives. Processes do **not**
+outlive Neovim; the journal persists each recipe (cmd + cwd + workspace) and the
+last-active instance is respawned on restart, the rest spawn lazily on first use.
 
-## 🧲 Synced Terminals (workspaces)
+## 🧲 Workspaces (terminal groups + project linking)
 | Key | Action |
 |-----|--------|
-| `<leader>tw` | Workspace switcher (one float attaches to a multi-window session) |
+| `<leader>tw` | Workspace switcher (one float shows the group's active terminal; dots + C-j/k cycle members) |
 | `<leader>tN` | New named workspace |
-| `<leader>tW` | **New window in the active workspace** (shell) — how a workspace gets populated |
-| `<leader>tC` | **New window in the active workspace** (prompt for command) |
-| `<leader>tK` | Kill workspace (rigid — all member processes + journal entry) |
+| `<leader>tW` | **New terminal in the active workspace** (shell) |
+| `<leader>tC` | **New terminal in the active workspace** (prompt for command) |
+| `<leader>tK` | Kill workspace (every member process + journal entry) |
+| `<leader>tL` | **Link** the selected workspace to the current project directory |
+| `<leader>tU` | Unlink a workspace |
+| `<leader>tO` | Open the workspace linked to the current cwd |
 
-Terminal groups for long-running sets (make watch / agents / logs). Terminal-instance
-sessions never appear in workspace pickers; `kill_all` (alpha dashboard) is
-**project-scoped** — other projects' terminals and agent sessions are never touched.
+Workspaces are in-process groups, not daemons. Linking stores the project directory
+in the journal so returning to that project can reopen its workspace with
+`<leader>tO` (and the link is shown in the workspace picker).
 
 ## 🧠 LSP
 | Key | Action |
@@ -65,6 +68,21 @@ sessions never appear in workspace pickers; `kill_all` (alpha dashboard) is
 | `<leader>dd` | Trouble: diagnostics list |
 | `<leader>lh` | Toggle inlay hints |
 | `<leader>ls` / `<leader>lw` | Document / workspace symbols (telescope) |
+| `<leader>cS` | C/C++: switch source/header (clangd) |
+| `<leader>cD` / `gy` | Type definition |
+| `<leader>cl` | C/C++: line diagnostics |
+| `<leader>lf` | Format buffer (conform, LSP fallback) |
+
+clangd runs with `--background-index` but **without `--clang-tidy`** by default
+(the per-file lint was the input-lag source). Compile databases are discovered in
+the project root and common build dirs (build/out/builddir/cmake-build-*).
+
+| Command | Action |
+|---------|--------|
+| `:CppInfo` | clangd root, compile DB, tidy state |
+| `:ClangdRestart` | Restart clangd for the current buffer |
+| `:CppTidyToggle` | Enable/disable `--clang-tidy` for new clangd clients |
+| `:CppGenCompileDb` | `cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON` into ./build |
 
 ## 🔍 Telescope
 | Key | Action |

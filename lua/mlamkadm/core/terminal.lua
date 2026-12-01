@@ -1,24 +1,24 @@
 -- /lua/mlamkadm/core/terminal.lua
--- Terminal Management System — the ORIGINAL UX, ported 1:1 onto the tmux
--- daemon (mlamkadm.core.workspace).
+-- Terminal Management System — NATIVE Neovim terminals, no tmux.
 --
--- Port contract (pre-zellij-split terminal.lua):
---   * One terminal INSTANCE per registry entry; each instance is its own
---     headless tmux session (nvim-<proj>-<hash>-term-<key>). The float's
---     buffer runs `tmux attach-session` — hiding a terminal closes the
---     WINDOW ONLY; the buffer, the attach job and the instance's process
---     keep running. Re-opening shows the SAME buffer (scrollback intact).
---   * Singleton by command (get_term_by_cmd → get_term_by_key): one
---     lazygit instance per project, forever — reachable from anywhere.
+-- Contract:
+--   * One terminal INSTANCE per registry entry = one Neovim terminal buffer
+--     running the command directly (termopen). Hiding the float closes the
+--     WINDOW only: the buffer and the process keep running for the lifetime
+--     of this Neovim session.
+--   * Because the buffer is a genuine terminal buffer, normal mode behaves
+--     like any other buffer: hjkl / w / b / gg / G / <C-d> / <C-u> scroll,
+--     visual mode + yank + search all work. Terminal-mode input is one
+--     <C-Esc> away.
+--   * Singleton by key: one lazygit instance per project, forever.
 --   * <C-t> strict toggle of the LAST-ACTIVE terminal (never cycles);
---     <C-j>/<C-k> cycle live terminals (never drops the popup);
---     <C-d> kills current then pulls up the next live one (wrapping);
---     <C-n>/<leader>tn spawn a NEW instance (hides current first).
---   * Persistence: journal records each instance's cmd (smart resurrect:
---     dead session respawns the recipe; live session re-attaches).
---
--- The workspace layer (one float attaching to a multi-WINDOW tmux session)
--- stays as a separate "synced terminals" feature: <leader>tw/tN/tK.
+--     <C-j>/<C-k> cycle live terminals; <C-d> kills current then pulls up
+--     the next live one (wrapping); <C-n>/<leader>tn spawn a NEW instance.
+--   * Workspaces are named GROUPS of instances. The group float displays the
+--     active member; its winbar dots + <C-j>/<C-k> cycle members.
+--   * Persistence: recipes (cmd + cwd) are journaled. On restart the
+--     registry is rebuilt and instances spawn lazily — processes are not
+--     daemons, by design.
 
 local W = require("mlamkadm.core.workspace")
 
@@ -29,71 +29,53 @@ local M = {}
 -- ----------------------------------------------------------------------------
 local config = {
     -- No border: the popup is a clean rectangle with a winbar (top status bar)
-    -- instead of a titled outline. This removes all "|" / "-" border glyphs.
+    -- instead of a titled outline.
     border = "none",
     width = 0.9,
     height = 0.85,
     title = "Terminal",
-    title_pos = "center", -- center | left | right
     bar_hl = "TerminalBar",
     close_key = "<C-t>",
     winblend = 0,
     zindex = 50,
     scrollback = 100000,
-    -- Winbar sync poll while a float is open (workspace window dots).
-    sync_ms = 2000,
+    -- Grace (ms) between SIGTERM and SIGKILL when a terminal is killed.
+    kill_grace_ms = 100,
 }
 
 -- ----------------------------------------------------------------------------
 -- State
 -- ----------------------------------------------------------------------------
--- Terminal registry — structure:
---   { id, key, cmd, session, buf, win, opts, open, killing, detaching }
--- `key` is the singleton key (sanitized cmd); `session` the daemon session.
+-- Terminal registry:
+--   { id, key, cmd, recipe, cwd, ws, buf, win, pid, opts, open, dead, killing }
 local terminals = {}
 local next_id = 1
 local last_active_id = nil
 
--- Workspace ("synced terminals") floats: ws_floats[name] = { buf, win, job, title, killing, detaching }
-local ws_floats = {}
-local poll_timer = nil
-
--- Forward declaration: defined in the workspace section below, referenced
--- by registry functions defined earlier (kill_current).
-local visible_ws
+-- Workspace group views: ws_views[name] = { win, active_id }
+local ws_views = {}
 
 -- ----------------------------------------------------------------------------
--- Helpers (ported from the old module)
+-- Helpers
 -- ----------------------------------------------------------------------------
--- Is this tracked terminal not a zombie? A terminal is a zombie when it has
--- no buffer AND no window (killed/detached but never removed from the
--- registry). Such entries must not render a bar dot.
-local function is_live(term)
-    if not term then
-        return false
-    end
-    if term.buf and vim.api.nvim_buf_is_valid(term.buf) then
-        return true
-    end
-    if term.win and vim.api.nvim_win_is_valid(term.win) then
-        return true
-    end
-    -- Just created (open flag true, buffer not yet materialized).
-    return term.open == true
+local function trim(s)
+    return ((s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
---- Is the tracked terminal's attach job actually live?
--- Ported from the old is_alive: dead channels keep the handle but the pty
--- becomes an empty string. A detached (jobstopped) buffer reads as dead —
--- the registry entry survives, re-open spawns a fresh attach client.
+local function buf_valid(buf)
+    return buf and vim.api.nvim_buf_is_valid(buf)
+end
+
+local function win_valid(win)
+    return win and vim.api.nvim_win_is_valid(win)
+end
+
+--- Is this tracked terminal's process actually live?
 local function is_alive(term)
-    if not term then
+    if not term or term.dead then
         return false
     end
-    if not term.buf or not vim.api.nvim_buf_is_valid(term.buf) then
-        return false
-    end
-    if vim.bo[term.buf].buftype ~= "terminal" then
+    if not buf_valid(term.buf) or vim.bo[term.buf].buftype ~= "terminal" then
         return false
     end
     local chan = vim.b[term.buf].terminal_job_id
@@ -107,10 +89,6 @@ local function is_alive(term)
     return info.pty ~= nil and info.pty ~= ""
 end
 
-local function get_term_by_id(id)
-    return terminals[id]
-end
-
 local function get_term_by_key(key)
     for _, term in pairs(terminals) do
         if term.key == key then
@@ -121,8 +99,7 @@ local function get_term_by_key(key)
 end
 
 --- Is this command a plain interactive shell? Shells are NOT singletons by
---- command: each is its own instance with a stable, readable `shell-N` key
---- (instead of junk like `bin-zsh-4` derived from /bin/zsh).
+--- command: each is its own instance with a stable, readable shell-N key.
 local function is_shell_cmd(cmd)
     if not cmd or cmd == "" then
         return false
@@ -130,8 +107,6 @@ local function is_shell_cmd(cmd)
     if cmd == vim.o.shell then
         return true
     end
-    -- Only a BARE shell counts (single token, no args): `bash -c '...'` is a
-    -- command, not an interactive shell, and must keep its command identity.
     local base = cmd:match("^(%S+)$")
     if not base then
         return false
@@ -140,7 +115,6 @@ local function is_shell_cmd(cmd)
     return base == "zsh" or base == "bash" or base == "sh" or base == "fish" or base == "ksh"
 end
 
---- Smallest unused `shell-N` key.
 local function next_shell_key()
     local used = {}
     for _, t in pairs(terminals) do
@@ -156,7 +130,6 @@ local function next_shell_key()
     return "shell-" .. i
 end
 
---- Most recently used shell instance (toggle(shell) focuses it).
 local function newest_shell_term()
     local best = nil
     for _, t in pairs(terminals) do
@@ -167,9 +140,6 @@ local function newest_shell_term()
     return best
 end
 
---- Old get_term_by_cmd: first registry entry whose cmd matches exactly.
---- toggle() falls back to this so singleton toggles re-use new_term
---- instances of the same command (old semantics — no duplicate spawns).
 local function get_term_by_cmd(cmd)
     for _, term in pairs(terminals) do
         if term.cmd == cmd then
@@ -179,21 +149,23 @@ local function get_term_by_cmd(cmd)
     return nil
 end
 
---- The id of the currently visible registry terminal, or nil.
 local function visible_id()
     for id, term in pairs(terminals) do
-        if term.win and vim.api.nvim_win_is_valid(term.win) then
+        if win_valid(term.win) then
             return id
         end
     end
     return nil
 end
 
---- Sorted ids of live tracked terminals only.
-local function alive_ids()
+local function alive_ids(scope)
     local ids = {}
     for id, term in pairs(terminals) do
-        if is_alive(term) then
+        local in_scope = true
+        if scope == "global" then
+            in_scope = term.ws == nil
+        end
+        if in_scope and is_alive(term) then
             table.insert(ids, id)
         end
     end
@@ -210,21 +182,63 @@ local function index_of(ids, id)
     return nil
 end
 
+--- Terms belonging to a workspace, sorted by registry id.
+function M.workspace_terms(name)
+    local out = {}
+    local view = ws_views[name]
+    for id, term in pairs(terminals) do
+        if term.ws == name then
+            table.insert(out, {
+                id = id,
+                name = term.key,
+                cmd = term.cmd,
+                cwd = term.cwd,
+                recipe = term.recipe,
+                open = term.open,
+                dead = term.dead == true,
+                active = view and view.active_id == id or false,
+            })
+        end
+    end
+    table.sort(out, function(a, b)
+        return a.id < b.id
+    end)
+    return out
+end
+
+--- Distinct workspace names present in the live registry.
+function M.workspace_names()
+    local seen, out = {}, {}
+    for _, term in pairs(terminals) do
+        if term.ws and not seen[term.ws] then
+            seen[term.ws] = true
+            table.insert(out, term.ws)
+        end
+    end
+    table.sort(out)
+    return out
+end
+
+function M.find_by_key(key)
+    return get_term_by_key(key)
+end
+
 -- ----------------------------------------------------------------------------
--- Winbar (dots: one per live terminal, active highlighted) — old port
+-- Winbar (dots: one per live terminal in scope, active highlighted)
 -- ----------------------------------------------------------------------------
-local function render_bar(term)
+local function render_bar(term, active_id)
     local ids = {}
-    for id in pairs(terminals) do
-        if is_live(terminals[id]) then
+    for id, t in pairs(terminals) do
+        if (term.ws and t.ws == term.ws) or (not term.ws and not t.ws) then
             table.insert(ids, id)
         end
     end
     table.sort(ids)
+    active_id = active_id or (term and term.id)
 
     local bar = ""
     for i, id in ipairs(ids) do
-        local active = (id == term.id)
+        local active = (id == active_id)
         local hl = active and "TerminalBarActive" or "TerminalBarInactive"
         local dot = active and "●" or "○"
         bar = bar .. string.format("%%#%s#%s", hl, dot)
@@ -233,95 +247,189 @@ local function render_bar(term)
         end
     end
     if bar == "" then
-        bar = term._bar_title or config.title -- fallback (no tracked terminals)
+        bar = term._bar_title or config.title
     end
     return string.format("%%#%s#  %s  %%*", config.bar_hl, bar)
 end
 
---- Re-render the winbar on every open terminal window so the dots stay in
--- sync as terminals are created/closed/cycled. Also refreshes workspace
---- float bars (window dots) so both features read consistently.
 local function refresh_bars()
     for _, t in pairs(terminals) do
-        if t.win and vim.api.nvim_win_is_valid(t.win) then
+        if win_valid(t.win) then
             vim.wo[t.win].winbar = render_bar(t)
         end
     end
-    for name, fl in pairs(ws_floats) do
-        if fl.win and vim.api.nvim_win_is_valid(fl.win) then
-            local wins = W.windows(name)
-            local dots = ""
-            for i, w in ipairs(wins) do
-                local hl = w.active and "TerminalBarActive" or "TerminalBarInactive"
-                local dot = w.active and "●" or "○"
-                dots = dots .. string.format("%%#%s#%s", hl, dot)
-                if i < #wins then
-                    dots = dots .. " "
-                end
-            end
-            local label = (#wins > 0) and (dots .. "  " .. (#wins .. " win")) or (fl.title or "Workspace")
-            vim.wo[fl.win].winbar = string.format("%%#%s#  %s  %%*", config.bar_hl, label)
+    for name, view in pairs(ws_views) do
+        if win_valid(view.win) then
+            local active = view.active_id and terminals[view.active_id]
+            local scope = active or { ws = name, _bar_title = "Workspace: " .. name }
+            vim.wo[view.win].winbar = render_bar(scope, view.active_id)
         end
     end
 end
 
--- Light poll while any float is open: keeps workspace window dots truthful.
-local function sync_poll_start()
-    if poll_timer then
+-- ----------------------------------------------------------------------------
+-- Spawn / teardown
+-- ----------------------------------------------------------------------------
+local on_term_exit
+
+local function spawn(term)
+    if buf_valid(term.buf) then
+        pcall(vim.api.nvim_buf_delete, term.buf, { force = true })
+    end
+    term.buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[term.buf].bufhidden = "hide"
+    vim.bo[term.buf].swapfile = false
+    pcall(function()
+        vim.bo[term.buf].scrollback = config.scrollback
+    end)
+
+    local cmd = term.cmd or vim.o.shell
+    local argv
+    if is_shell_cmd(cmd) then
+        argv = { cmd }
+    else
+        -- Non-interactive command: run through the login shell so the user's
+        -- PATH/aliases/env match what a terminal would see, then exit.
+        argv = { vim.o.shell, "-lc", cmd }
+    end
+
+    local cwd = term.cwd
+    if not cwd or cwd == "" or vim.fn.isdirectory(cwd) == 0 then
+        cwd = vim.fn.getcwd()
+    end
+
+    term.dead = false
+    local ok, job = pcall(vim.api.nvim_buf_call, term.buf, function()
+        return vim.fn.termopen(argv, {
+            cwd = cwd,
+            on_exit = function(_, code)
+                vim.schedule(function()
+                    on_term_exit(term.id, code)
+                end)
+            end,
+        })
+    end)
+    if not ok or not job or job <= 0 then
+        vim.notify("failed to start terminal '" .. tostring(term.key) .. "'", vim.log.levels.ERROR)
+        term.dead = true
+        return false
+    end
+    term.pid = vim.fn.jobpid(job)
+    term.job = job
+    term.open = false
+    term.cwd = cwd
+    -- Identify native terminals to the rest of the config (title/statusline).
+    vim.b[term.buf].mlamkadm_term_key = term.key
+    vim.b[term.buf].mlamkadm_term_ws = term.ws
+
+    -- Buffer-local maps: restore native normal-mode scrolling inside the
+    -- terminal (the global <C-d> kill map must not eat scroll-down here).
+    local map = { noremap = true, silent = true, buffer = term.buf }
+    vim.keymap.set("n", "<C-d>", "<C-d>", map)
+    vim.keymap.set("n", "<C-u>", "<C-u>", map)
+    vim.keymap.set("t", config.close_key, function()
+        M.toggle(term.id)
+    end, { noremap = true, silent = true, buffer = term.buf, desc = "Hide terminal" })
+    vim.keymap.set("t", "<C-Esc>", function()
+        -- Leave terminal mode: <C-><C-n> expressed as raw control bytes so
+        -- this file stays escape-sequence free.
+        vim.api.nvim_feedkeys(string.char(28) .. string.char(14), "n", false)
+    end, { noremap = true, silent = true, buffer = term.buf, desc = "Terminal normal mode" })
+    return true
+end
+
+--- Kill the terminal's whole process tree (SIGTERM -> grace -> SIGKILL),
+--- then tear down the buffer. Never kills Neovim's own process group.
+local function kill_process(term)
+    local pid = term.pid
+    if pid and pid > 0 then
+        local pgid = tonumber(trim(vim.fn.system({ "ps", "-o", "pgid=", "-p", tostring(pid) })))
+        local own = tonumber(trim(vim.fn.system({ "ps", "-o", "pgid=", "-p", tostring(vim.fn.getpid()) })))
+        if pgid and pgid > 0 and pgid ~= own then
+            vim.fn.system({ "kill", "-TERM", "-" .. pgid })
+            local deadline = vim.uv.now() + config.kill_grace_ms
+            while vim.uv.now() < deadline do
+                vim.fn.system({ "kill", "-0", "-" .. pgid })
+                if vim.v.shell_error ~= 0 then
+                    break
+                end
+                vim.wait(10)
+            end
+            vim.fn.system({ "kill", "-0", "-" .. pgid })
+            if vim.v.shell_error == 0 then
+                vim.fn.system({ "kill", "-KILL", "-" .. pgid })
+            end
+        else
+            -- Same process group as Neovim: only stop the job's own pty.
+            if term.buf and buf_valid(term.buf) then
+                local chan = vim.b[term.buf].terminal_job_id
+                if chan and chan > 0 then
+                    pcall(vim.fn.jobstop, chan)
+                end
+            end
+        end
+    elseif term.buf and buf_valid(term.buf) then
+        local chan = vim.b[term.buf].terminal_job_id
+        if chan and chan > 0 then
+            pcall(vim.fn.jobstop, chan)
+        end
+    end
+    term.pid = nil
+    term.job = nil
+end
+
+on_term_exit = function(id, _code)
+    local term = terminals[id]
+    if not term or term.killing then
         return
     end
-    poll_timer = vim.loop.new_timer()
-    poll_timer:start(config.sync_ms, config.sync_ms, function()
-        vim.schedule(function()
-            local any = visible_id() ~= nil
-            if not any then
-                for _, fl in pairs(ws_floats) do
-                    if fl.win and vim.api.nvim_win_is_valid(fl.win) then
-                        any = true
-                    end
+    -- The process ended on its own (e.g. lazygit quit). Keep the registry
+    -- entry + buffer so its output stays readable; the next toggle respawns.
+    term.dead = true
+    if win_valid(term.win) then
+        pcall(vim.api.nvim_win_close, term.win, false)
+        term.win = nil
+    end
+    term.open = false
+    -- Workspace view showing this terminal: fall back to the next live one,
+    -- or close the view.
+    for name, view in pairs(ws_views) do
+        if view.active_id == id then
+            local next_id = nil
+            for other_id, other in pairs(terminals) do
+                if other.ws == name and other_id ~= id and is_alive(other) then
+                    next_id = other_id
+                    break
                 end
             end
-            if not any then
-                if poll_timer then
-                    poll_timer:stop()
-                    poll_timer:close()
-                    poll_timer = nil
-                end
-                return
+            view.active_id = next_id
+            if next_id and win_valid(view.win) then
+                vim.api.nvim_win_set_buf(view.win, terminals[next_id].buf)
+            elseif win_valid(view.win) then
+                pcall(vim.api.nvim_win_close, view.win, false)
+                view.win = nil
             end
-            -- Digest-gated: writes only when a session's scrollback changed.
-            W.save_history()
-            refresh_bars()
-        end)
-    end)
+        end
+    end
+    refresh_bars()
 end
 
 -- ----------------------------------------------------------------------------
 -- Float machinery
 -- ----------------------------------------------------------------------------
-local function create_float(term)
+local function create_geometry(width_ratio, height_ratio, position)
     local screen_width = vim.o.columns
     local screen_height = vim.o.lines
-
-    local width = math.floor(screen_width * (term.opts.width or config.width))
-    local height = math.floor(screen_height * (term.opts.height or config.height))
+    local width = math.floor(screen_width * (width_ratio or config.width))
+    local height = math.floor(screen_height * (height_ratio or config.height))
     local row = math.floor((screen_height - height) / 2)
     local col = math.floor((screen_width - width) / 2)
 
-    local position = term.opts.position or "center"
     if position == "right" then
         col = screen_width - width - 2
     elseif position == "left" then
         col = 2
     end
-
-    local title = term.opts.title or config.title
-    -- If title is default, derive from command (old behavior).
-    if title == config.title and term.cmd then
-        local cmd_name = term.cmd:match("^(%S+)") or term.cmd
-        title = cmd_name:gsub("^%l", string.upper) .. " (" .. term.id .. ")"
-    end
-    term._bar_title = title
 
     return {
         relative = "editor",
@@ -329,106 +437,50 @@ local function create_float(term)
         height = height,
         row = row,
         col = col,
-        border = config.border, -- "none": no outline, no "|" / "-"
+        border = config.border,
         style = "minimal",
         zindex = config.zindex,
     }
 end
 
---- Prepare the terminal's buffer: fresh (unmodified) buffer + options +
---- buffer-local keymaps + session ensure (respawn if dead IS the
---- smart-resurrect). The attach client is launched separately, AFTER the
---- window has made this buffer current (old ordering: nvim_open_win with
---- enter=true BEFORE termopen — termopen attaches to the current buffer).
-local function prepare_term(term)
-    -- A stale (detached/dead) buffer must not leak; termopen also refuses
-    -- modified buffers, so always materialize a fresh one.
-    if term.buf and vim.api.nvim_buf_is_valid(term.buf) then
-        pcall(vim.api.nvim_buf_delete, term.buf, { force = true })
+local function create_float(term)
+    local title = term.opts.title or config.title
+    if title == config.title and term.cmd then
+        local cmd_name = term.cmd:match("^(%S+)") or term.cmd
+        title = cmd_name:gsub("^%l", string.upper) .. " (" .. term.id .. ")"
     end
-    term.buf = vim.api.nvim_create_buf(false, true)
-    vim.api.nvim_buf_set_option(term.buf, "bufhidden", "hide")
-    pcall(function()
-        vim.bo[term.buf].scrollback = config.scrollback
-    end)
+    term._bar_title = title
+    return create_geometry(term.opts.width, term.opts.height, term.opts.position)
+end
 
-    local close_key = term.opts.close_key or config.close_key
-    local map_opts = { noremap = true, silent = true }
-    vim.api.nvim_buf_set_keymap(
-        term.buf,
-        "t",
-        close_key,
-        [[<C-\><C-n><cmd>lua require("mlamkadm.core.terminal").toggle(]] .. term.id .. [[)<CR>]],
-        map_opts
-    )
-    vim.api.nvim_buf_set_keymap(term.buf, "t", "<C-Esc>", [[<C-\><C-n>]], map_opts)
-
-    local sess, created = W.ensure_terminal(term.key, term.cmd, term.opts.cwd, term.recipe)
-    if not sess then
-        vim.notify("failed to start terminal '" .. term.key .. "'", vim.log.levels.ERROR)
-        return false
+local function hide_term_window(term)
+    if win_valid(term.win) then
+        pcall(vim.api.nvim_win_close, term.win, false)
     end
-    term.session = sess
-    -- Respawned ⇒ the previous contents are gone from the daemon; the attach
-    -- will seed the on-disk scrollback snapshot (history across a reboot).
-    -- Preserve the flag if restore_session already respawned this instance
-    -- (the session then exists here, so `created` is false).
-    term._respawned = created or term._respawned == true
+    term.win = nil
+    term.open = false
+end
+
+local function show_term_float(term, stay_normal)
+    if not is_alive(term) then
+        if not spawn(term) then
+            return false
+        end
+    end
+    term.win = vim.api.nvim_open_win(term.buf, true, create_float(term))
+    vim.api.nvim_win_set_option(term.win, "winblend", config.winblend)
+    term.open = true
+    last_active_id = term.id
+    refresh_bars()
+    if not stay_normal then
+        vim.cmd("startinsert")
+    end
     return true
 end
 
---- Launch the attach client on the CURRENT buffer — only valid when the
---- terminal's window has been opened with enter=true (term.buf is current).
-local function launch_attach(term)
-    local id = term.id
-    local key = term.key
-    -- Consume the respawn flag: the snapshot is seeded into this attach.
-    local respawned = term._respawned == true
-    term._respawned = false
-    return vim.fn.termopen(W.attach_cmd(term.session, { respawned = respawned }), {
-        on_exit = function(_job_id, _code, _event)
-            local t = terminals[id]
-            if not t then
-                return -- already reaped
-            end
-            if t.killing or t.detaching then
-                -- Intentional teardown/detach: buffer dies, the instance
-                -- (daemon session) lives on. No journal purge.
-                if t.win and vim.api.nvim_win_is_valid(t.win) then
-                    pcall(vim.api.nvim_win_close, t.win, true)
-                    t.win = nil
-                end
-                if t.buf and vim.api.nvim_buf_is_valid(t.buf) then
-                    pcall(vim.api.nvim_buf_delete, t.buf, { force = true })
-                    t.buf = nil
-                end
-                return
-            end
-            -- Genuine exit (process ended inside tmux / session died):
-            -- old behavior — always clear the registry entry on exit.
-            if t.win and vim.api.nvim_win_is_valid(t.win) then
-                pcall(vim.api.nvim_win_close, t.win, true)
-                t.win = nil
-            end
-            if t.buf and vim.api.nvim_buf_is_valid(t.buf) then
-                pcall(vim.api.nvim_buf_delete, t.buf, { force = true })
-                t.buf = nil
-            end
-            terminals[id] = nil
-            W.remove_terminal(key)
-            if last_active_id == id then
-                last_active_id = nil
-            end
-            refresh_bars()
-        end,
-    })
-end
-
 -- ----------------------------------------------------------------------------
--- Core Terminal Management (old semantics, daemon-backed)
+-- Core terminal management
 -- ----------------------------------------------------------------------------
-
---- Create a new terminal registry entry (no spawn yet).
 function M.create_term(cmd, opts)
     opts = opts or {}
     local id = next_id
@@ -438,8 +490,6 @@ function M.create_term(cmd, opts)
     if not key then
         key = is_shell_cmd(cmd) and next_shell_key() or W._safe_window_name(cmd or "term")
     end
-    -- New non-shell instances (not singleton toggles) get a unique key; shell
-    -- keys are already unique by construction (shell-N).
     if opts.unique and not key:match("^shell%-(%d+)$") then
         key = key .. "-" .. id
     end
@@ -448,22 +498,21 @@ function M.create_term(cmd, opts)
         id = id,
         key = key,
         cmd = cmd or vim.o.shell,
-        -- recipe: what to actually run on respawn (the real last command,
-        -- captured by the shell hook). Falls back to the launch cmd.
-        recipe = opts.recipe,
+        recipe = opts.recipe or cmd or vim.o.shell,
+        cwd = opts.cwd,
+        ws = opts.ws,
         opts = opts,
-        session = opts.session or W.terminal_session_name(key),
         buf = nil,
         win = nil,
         open = false,
+        dead = true,
     }
     terminals[id] = term
     return term
 end
 
---- Toggle a terminal: visible → hide (WINDOW ONLY — buffer, client and the
---- instance keep running); hidden → show the SAME buffer (old contract).
--- @param id_or_cmd: terminal ID or command string (singleton by key)
+--- Toggle a terminal: visible -> hide (window only; process keeps running);
+--- hidden -> show the same buffer, respawning only if the process ended.
 function M.toggle(id_or_cmd, opts, stay_normal)
     local term
     opts = opts or {}
@@ -471,9 +520,6 @@ function M.toggle(id_or_cmd, opts, stay_normal)
     if type(id_or_cmd) == "number" then
         term = terminals[id_or_cmd]
     else
-        -- Lookup order: explicit key, else the newest SHELL instance (shells
-        -- are per-instance, not per-command), else singleton by key then by
-        -- exact cmd (old get_term_by_cmd semantics).
         if opts.key then
             term = get_term_by_key(opts.key)
         elseif is_shell_cmd(id_or_cmd) then
@@ -489,52 +535,35 @@ function M.toggle(id_or_cmd, opts, stay_normal)
     if not term then
         return
     end
-
     if opts.position then
         term.opts.position = opts.position
     end
 
-    -- If open, hide it — close the window ONLY. The buffer and the attach
-    -- client keep running; scrollback survives; re-open is a pure window show.
-    if term.win and vim.api.nvim_win_is_valid(term.win) then
-        vim.api.nvim_win_close(term.win, false) -- hide
-        term.win = nil
-        term.open = false
+    -- Workspace member: toggle through its group view (one float per group).
+    if term.ws then
+        if ws_views[term.ws] and win_valid(ws_views[term.ws].win) then
+            local view = ws_views[term.ws]
+            if view.active_id == term.id then
+                hide_ws_float(term.ws)
+                last_active_id = term.id
+                return
+            end
+        end
         last_active_id = term.id
-        W.save_history() -- snapshot before the user can reboot on us
-        refresh_bars()
+        show_ws_float(term.ws, { active_id = term.id, stay_normal = stay_normal })
         return
     end
 
-    -- Reuse the live buffer if the client is still attached (hidden float);
-    -- otherwise prepare a fresh buffer (session ensured — resurrect if the
-    -- instance died) and launch the attach client AFTER the window makes
-    -- the buffer current (termopen binds to the current buffer).
-    local needs_start = not is_alive(term)
-    if needs_start then
-        if not prepare_term(term) then
-            return
-        end
+    if win_valid(term.win) then
+        hide_term_window(term)
+        last_active_id = term.id
+        return
     end
 
-    local win_opts = create_float(term)
-    term.win = vim.api.nvim_open_win(term.buf, true, win_opts)
-    vim.api.nvim_win_set_option(term.win, "winblend", config.winblend)
-    term.open = true
     last_active_id = term.id
-    refresh_bars()
-    sync_poll_start()
-
-    if needs_start then
-        launch_attach(term)
-    end
-
-    if not stay_normal then
-        vim.cmd("startinsert")
-    end
+    show_term_float(term, stay_normal)
 end
 
--- Wrapper for _G.Poptui compatibility
 function M.toggle_popup(cmd, position, opts)
     opts = opts or {}
     if position then
@@ -543,157 +572,116 @@ function M.toggle_popup(cmd, position, opts)
     M.toggle(cmd, opts)
 end
 
---- Create a fresh terminal instance (no singleton) and open it, hiding the
---- current popup first (old M.new_term).
+--- Create a fresh terminal instance (no singleton) and open it.
 function M.new_term(cmd, opts)
     opts = opts or {}
     local term = M.create_term(cmd or vim.o.shell, vim.tbl_deep_extend("force", { unique = true }, opts))
     for _, t in pairs(terminals) do
-        if t ~= term and t.win and vim.api.nvim_win_is_valid(t.win) then
-            pcall(vim.api.nvim_win_close, t.win, false)
-            t.win = nil
-            t.open = false
+        if t ~= term and win_valid(t.win) then
+            hide_term_window(t)
         end
+    end
+    for name in pairs(ws_views) do
+        hide_ws_float(name)
     end
     M.toggle(term.id, nil, false)
     return term
 end
 
--- ----------------------------------------------------------------------------
--- Navigation & Management (old logic, 1:1)
--- ----------------------------------------------------------------------------
-
---- <C-t>: strict toggle of the LAST-ACTIVE terminal. Never cycles, never
---- drops: a visible terminal hides and is remembered; nothing visible →
---- the remembered one comes back (fallback: first live, else primary).
+--- <C-t>: strict toggle of the LAST-ACTIVE terminal.
 function M.toggle_last_active()
-    local visible = visible_id()
-    if visible then
-        local term = terminals[visible]
-        if term.win and vim.api.nvim_win_is_valid(term.win) then
-            pcall(vim.api.nvim_win_close, term.win, false)
-            term.win = nil
-            term.open = false
-        end
-        last_active_id = visible
-        W.save_history()
+    local ws_name = visible_ws()
+    if ws_name then
+        hide_ws_float(ws_name)
         return
     end
 
-    if last_active_id and terminals[last_active_id] and is_alive(terminals[last_active_id]) then
+    local visible = visible_id()
+    if visible then
+        local term = terminals[visible]
+        hide_term_window(term)
+        last_active_id = visible
+        return
+    end
+
+    if last_active_id and terminals[last_active_id] then
         M.toggle(last_active_id)
         return
     end
 
-    local ids = alive_ids()
+    local ids = alive_ids("global")
     if #ids > 0 then
         M.toggle(ids[1])
         return
     end
 
-    -- No live tracked terminals → open the primary terminal (old open_zellij
-    -- fallback: the project's main persistent session).
     M.open_primary()
 end
 
---- <leader>tz: strict toggle of the project's PRIMARY terminal — if it is
---- visible, close it; otherwise hide any other visible floats and open it,
---- so it always shows exactly the primary terminal (never cycles).
+--- <leader>tz: strict toggle of the project's PRIMARY terminal.
 function M.open_primary()
     local term = get_term_by_key("primary")
     if not term then
         term = M.create_term(vim.o.shell, { key = "primary", title = "Terminal" })
     end
 
-    if term.win and vim.api.nvim_win_is_valid(term.win) then
-        pcall(vim.api.nvim_win_close, term.win, false)
-        term.win = nil
-        term.open = false
+    if win_valid(term.win) then
+        hide_term_window(term)
         last_active_id = term.id
-        refresh_bars()
         return
     end
 
     for _, t in pairs(terminals) do
-        if t ~= term and t.win and vim.api.nvim_win_is_valid(t.win) then
-            pcall(vim.api.nvim_win_close, t.win, false)
-            t.win = nil
-            t.open = false
+        if t ~= term and win_valid(t.win) then
+            hide_term_window(t)
         end
+    end
+    for name in pairs(ws_views) do
+        hide_ws_float(name)
     end
     M.toggle(term.id)
 end
 
---- Cycle to the next live terminal; wrap at end. Only cycles when a
---- terminal is actually showing and there are 2+ live ones. Never drops
---- the popup: closes the current AFTER picking a confirmed-live target.
-function M.cycle_next()
+local function cycle_registry(dir)
     local cur = visible_id()
     if not cur then
-        -- Workspace float visible? Cycle its windows (synced terminals).
-        M.cycle_ws_windows("next")
+        local ws_name = visible_ws()
+        if ws_name then
+            return M.cycle_workspace(ws_name, dir)
+        end
         return
     end
 
-    local ids = alive_ids()
+    local ids = alive_ids("global")
     local n = #ids
     if n < 2 then
         return
     end
-
     local cur_idx = index_of(ids, cur)
     if not cur_idx then
         return
     end
-
-    local target = ids[(cur_idx % n) + 1]
+    local target
+    if dir == "prev" then
+        target = ids[((cur_idx - 2) % n) + 1]
+    else
+        target = ids[(cur_idx % n) + 1]
+    end
     if not terminals[target] then
         return
     end
-
-    local cur_term = terminals[cur]
-    if cur_term.win and vim.api.nvim_win_is_valid(cur_term.win) then
-        pcall(vim.api.nvim_win_close, cur_term.win, false)
-        cur_term.win = nil
-        cur_term.open = false
-    end
+    hide_term_window(terminals[cur])
     M.toggle(target, nil, true)
+end
+
+function M.cycle_next()
+    return cycle_registry("next")
 end
 
 function M.cycle_prev()
-    local cur = visible_id()
-    if not cur then
-        M.cycle_ws_windows("prev")
-        return
-    end
-
-    local ids = alive_ids()
-    local n = #ids
-    if n < 2 then
-        return
-    end
-
-    local cur_idx = index_of(ids, cur)
-    if not cur_idx then
-        return
-    end
-
-    local target = ids[((cur_idx - 2) % n) + 1]
-    if not terminals[target] then
-        return
-    end
-
-    local cur_term = terminals[cur]
-    if cur_term.win and vim.api.nvim_win_is_valid(cur_term.win) then
-        pcall(vim.api.nvim_win_close, cur_term.win, false)
-        cur_term.win = nil
-        cur_term.open = false
-    end
-    M.toggle(target, nil, true)
+    return cycle_registry("prev")
 end
 
---- Kill a terminal by id: rigid session kill (SIGTERM→SIGKILL group sweep),
---- buffer teardown, registry + journal removal.
 function M.kill_term(id)
     local term = terminals[id]
     if not term then
@@ -701,22 +689,17 @@ function M.kill_term(id)
     end
 
     term.killing = true
-    if term.win and vim.api.nvim_win_is_valid(term.win) then
-        pcall(vim.api.nvim_win_close, term.win, true)
-        term.win = nil
-        term.open = false
+    hide_term_window(term)
+    for _, view in pairs(ws_views) do
+        if view.active_id == id then
+            view.active_id = nil
+        end
     end
-
-    -- Rigid: the process group dies with the instance. Nothing resurrects.
-    if term.session then
-        W.rigid_kill_session(term.session)
-    end
-    if term.buf and vim.api.nvim_buf_is_valid(term.buf) then
-        pcall(vim.fn.jobstop, vim.b[term.buf].terminal_job_id or 0)
+    kill_process(term)
+    if buf_valid(term.buf) then
         pcall(vim.api.nvim_buf_delete, term.buf, { force = true })
-        term.buf = nil
     end
-
+    term.buf = nil
     terminals[id] = nil
     W.remove_terminal(term.key)
     refresh_bars()
@@ -725,10 +708,7 @@ function M.kill_term(id)
     end
 end
 
---- <C-d>: kill the currently visible terminal (falls back to last-active),
---- then pull up the next live one (wrapping) so the float stays focused.
 function M.kill_current()
-    -- Workspace float visible → kill its active window (synced terminals).
     local ws_name = visible_ws()
     if ws_name then
         M.kill_ws_window(ws_name)
@@ -741,8 +721,7 @@ function M.kill_current()
         return
     end
 
-    -- Pick the next live terminal to show AFTER the kill (wrap at end).
-    local ids = alive_ids()
+    local ids = alive_ids("global")
     local n = #ids
     local next_target = nil
     local t_idx = index_of(ids, target)
@@ -753,9 +732,6 @@ function M.kill_current()
     end
 
     M.kill_term(target)
-
-    -- Keep the popup up with the next terminal (stay in normal mode, like
-    -- cycling). If nothing is left, the popup naturally drops.
     if next_target and terminals[next_target] then
         M.toggle(next_target, nil, true)
     end
@@ -768,8 +744,10 @@ function M.list_terminals()
             id = id,
             key = term.key,
             cmd = term.cmd,
-            buf = term.buf,
+            cwd = term.cwd,
+            ws = term.ws,
             open = term.open,
+            alive = is_alive(term),
             name = "Term " .. id .. ": " .. term.cmd,
         })
     end
@@ -787,9 +765,10 @@ function M.switch_terminal()
     end
 
     W.portrait_picker("Switch Terminal", terms, function(entry)
+        local badges = (entry.open and "[*] " or "[ ] ") .. (entry.alive and "" or "(dead) ")
         return {
             value = entry,
-            display = (entry.open and "[*] " or "[ ] ") .. entry.name,
+            display = badges .. entry.name .. (entry.ws and ("  @" .. entry.ws) or ""),
             ordinal = entry.name,
         }
     end, function(term)
@@ -798,100 +777,115 @@ function M.switch_terminal()
 end
 
 -- ----------------------------------------------------------------------------
--- Workspace ("synced terminals") feature — unchanged behavior
+-- Workspace group views
 -- ----------------------------------------------------------------------------
 function visible_ws()
-    for name, fl in pairs(ws_floats) do
-        if fl.win and vim.api.nvim_win_is_valid(fl.win) then
+    for name, view in pairs(ws_views) do
+        if win_valid(view.win) then
             return name
         end
     end
     return nil
 end
-local function ws_active_window(name)
-    for _, w in ipairs(W.windows(name)) do
-        if w.active then
-            return w.name
+
+function hide_ws_float(name)
+    local view = ws_views[name]
+    if not view then
+        return
+    end
+    if win_valid(view.win) then
+        pcall(vim.api.nvim_win_close, view.win, false)
+    end
+    view.win = nil
+end
+
+--- Show/focus the group float for a workspace, spawning the group's shell if
+--- the group is empty. opts.active_id picks the member to display.
+function show_ws_float(name, opts)
+    opts = opts or {}
+    W.ensure(name)
+
+    local view = ws_views[name]
+    if not view then
+        view = { win = nil, active_id = nil }
+        ws_views[name] = view
+    end
+
+    local terms = M.workspace_terms(name)
+    if #terms == 0 then
+        local term = M.create_term(vim.o.shell, { key = "main", ws = name })
+        view.active_id = term.id
+        terms = M.workspace_terms(name)
+    else
+        local target = opts.active_id or view.active_id
+        if not target or not terminals[target] or terminals[target].ws ~= name then
+            target = terms[1].id
+        end
+        view.active_id = target
+    end
+
+    local term = terminals[view.active_id]
+    if not term then
+        return
+    end
+    if not is_alive(term) then
+        if not spawn(term) then
+            return
         end
     end
-    return nil
-end
 
-local function hide_ws_float(name)
-    local fl = ws_floats[name]
-    if not fl then
-        return
+    if win_valid(view.win) then
+        vim.api.nvim_set_current_win(view.win)
+        vim.api.nvim_win_set_buf(view.win, term.buf)
+    else
+        local geo = create_geometry(term.opts.width, term.opts.height, term.opts.position)
+        view.win = vim.api.nvim_open_win(term.buf, true, geo)
+        vim.api.nvim_win_set_option(view.win, "winblend", config.winblend)
     end
-    fl.detaching = true
-    if fl.job then
-        pcall(vim.fn.jobstop, fl.job) -- clean client detach; session lives on
-        fl.job = nil
-    end
-    if fl.win and vim.api.nvim_win_is_valid(fl.win) then
-        pcall(vim.api.nvim_win_close, fl.win, false)
-        fl.win = nil
-    end
-    if fl.buf and vim.api.nvim_buf_is_valid(fl.buf) then
-        pcall(vim.api.nvim_buf_delete, fl.buf, { force = true })
-    end
-    ws_floats[name] = nil
-end
-
-local function show_ws_float(name, opts)
-    opts = opts or {}
-    local ws, created = W.ensure(name)
-    if not ws then
-        return
-    end
-    name = ws.name
-
-    local fl = ws_floats[name]
-    if fl and fl.win and vim.api.nvim_win_is_valid(fl.win) then
-        vim.api.nvim_set_current_win(fl.win)
-        refresh_bars()
-        return
-    end
-    hide_ws_float(name)
-
-    fl = { title = "Workspace: " .. name, killing = false, detaching = false }
-    ws_floats[name] = fl
-
-    local buf = vim.api.nvim_create_buf(false, true)
-    vim.api.nvim_buf_set_option(buf, "bufhidden", "hide")
-    pcall(function()
-        vim.bo[buf].scrollback = config.scrollback
-    end)
-    fl.buf = buf
-
-    local geo = create_float({ id = 0, opts = opts })
-    local win = vim.api.nvim_open_win(buf, true, geo)
-    vim.api.nvim_win_set_option(win, "winblend", config.winblend)
-    fl.win = win
+    term.open = true
+    last_active_id = term.id
     refresh_bars()
+    if not opts.stay_normal then
+        vim.cmd("startinsert")
+    end
+end
 
-    local job = vim.fn.termopen(W.attach_cmd(ws.session, { respawned = created }), {
-        on_exit = function()
-            local cur = ws_floats[name]
-            if not cur or cur.job ~= job then
-                return
-            end
-            if cur.killing or cur.detaching then
-                ws_floats[name] = nil
-                return
-            end
-            local rec = W.lookup(name)
-            if rec and not rec.live then
-                W.remove(name)
-                vim.notify("Workspace '" .. name .. "' ended (no windows left)", vim.log.levels.INFO)
-            end
-            hide_ws_float(name)
-            refresh_bars()
-        end,
-    })
-    fl.job = job
-
-    sync_poll_start()
-    vim.cmd("startinsert")
+--- Cycle the group's active member. Returns true when it cycled.
+function M.cycle_workspace(name, dir)
+    local terms = M.workspace_terms(name)
+    local n = #terms
+    if n < 2 then
+        return false
+    end
+    local view = ws_views[name]
+    local cur_idx = nil
+    for i, t in ipairs(terms) do
+        if view and t.id == view.active_id then
+            cur_idx = i
+            break
+        end
+    end
+    cur_idx = cur_idx or 1
+    local target_idx
+    if dir == "prev" then
+        target_idx = ((cur_idx - 2) % n) + 1
+    else
+        target_idx = (cur_idx % n) + 1
+    end
+    local target = terms[target_idx].id
+    if view and win_valid(view.win) then
+        view.active_id = target
+        local term = terminals[target]
+        if not is_alive(term) then
+            spawn(term)
+        end
+        vim.api.nvim_win_set_buf(view.win, term.buf)
+        refresh_bars()
+        last_active_id = target
+    else
+        show_ws_float(name, { active_id = target, stay_normal = true })
+    end
+    return true
 end
 
 function M.open_workspace(name)
@@ -907,31 +901,29 @@ end
 
 function M.new_workspace()
     vim.ui.input({ prompt = "New workspace name: " }, function(input)
-        input = vim.trim(input or "")
+        input = trim(input or "")
         if input == "" then
             return
         end
+        W.ensure(input)
         M.open_workspace(input)
+        vim.notify("Workspace '" .. input .. "' created. Link it to this project with <leader>tL", vim.log.levels.INFO)
     end)
 end
 
 function M.kill_workspace()
     W.pick_workspace(function(name)
         local n = #W.windows(name)
-        vim.ui.select({ "Kill '" .. name .. "' (" .. n .. " windows)", "Cancel" }, {
-            prompt = "Rigid kill: SIGTERM→SIGKILL all processes, no resurrect.",
+        vim.ui.select({ "Kill '" .. name .. "' (" .. n .. " terminals)", "Cancel" }, {
+            prompt = "Kill workspace and every terminal process in it.",
         }, function(choice)
             if not choice or choice == "Cancel" or not vim.startswith(choice, "Kill") then
                 return
             end
-            local fl = ws_floats[name]
-            if fl then
-                fl.killing = true
-                hide_ws_float(name)
-            end
+            hide_ws_float(name)
             local swept = W.remove(name)
             vim.notify(
-                string.format("Workspace '%s' killed (%d process group(s) SIGKILL'd)", name, swept),
+                string.format("Workspace '%s' killed (%d process(es) terminated)", name, swept),
                 vim.log.levels.INFO
             )
             refresh_bars()
@@ -939,91 +931,174 @@ function M.kill_workspace()
     end)
 end
 
---- Cycle windows of the visible workspace float (used when no registry
---- terminal is visible and <C-j>/<C-k> is pressed).
 function M.cycle_ws_windows(dir)
     local name = visible_ws()
     if not name then
         return
     end
-    if W.cycle(name, dir) then
+    if M.cycle_workspace(name, dir) then
         refresh_bars()
     end
 end
 
---- Add a terminal WINDOW to a workspace ("synced terminals"): this is how a
---- workspace becomes a real group instead of a single shell. The window is a
---- tmux window inside the workspace's session, so it is killed/resurrected
---- with the group and shows in the workspace float's dots.
--- @param ws_name string|nil  target workspace (default: visible/active)
--- @param cmd string|nil      command (default: $SHELL)
--- @return window name or nil
+--- Add a terminal to a workspace. This is how a workspace becomes a group.
 function M.new_ws_window(ws_name, cmd)
     if not ws_name or ws_name == "" then
-        ws_name = visible_ws() or active_ws_name()
+        ws_name = visible_ws() or W.active_name()
     end
-    local r = W.open_window(ws_name, cmd or vim.o.shell, { once = true })
+    local r = M.open_in_workspace(ws_name, cmd or vim.o.shell, { once = true })
     if not r then
-        vim.notify("failed to add window to workspace '" .. tostring(ws_name) .. "'", vim.log.levels.ERROR)
+        vim.notify("failed to add terminal to workspace '" .. tostring(ws_name) .. "'", vim.log.levels.ERROR)
         return nil
     end
-    -- If the workspace float is up, keep it focused on the new window.
-    if visible_ws() then
-        show_ws_float(ws_name, {})
+    if visible_ws() == ws_name then
+        show_ws_float(ws_name, { active_id = r.id })
     end
     refresh_bars()
     return r.name
 end
 
---- Prompt for a command, then add it as a window to the workspace.
 function M.new_ws_window_prompt()
-    local ws_name = visible_ws() or active_ws_name()
-    vim.ui.input({ prompt = "Command for new window in '" .. ws_name .. "' (empty = shell): " }, function(input)
-        input = vim.trim(input or "")
-        if input == "" then
-            return
-        end
-        M.new_ws_window(ws_name, input)
+    local ws_name = visible_ws() or W.active_name()
+    vim.ui.input({ prompt = "Command for new terminal in '" .. ws_name .. "' (empty = shell): " }, function(input)
+        input = trim(input or "")
+        M.new_ws_window(ws_name, input ~= "" and input or vim.o.shell)
     end)
 end
 
---- Kill the active window of a visible workspace float.
 function M.kill_ws_window(name)
-    local cur = ws_active_window(name)
-    if not cur then
-        vim.notify("No workspace window to kill", vim.log.levels.INFO)
-        return
-    end
-    local died = W.kill_window(name, cur)
-    if died then
-        local fl = ws_floats[name]
-        if fl then
-            fl.killing = true
-            hide_ws_float(name)
+    local view = ws_views[name]
+    local target = view and view.active_id
+    if not target then
+        local terms = M.workspace_terms(name)
+        if #terms == 0 then
+            vim.notify("No workspace terminal to kill", vim.log.levels.INFO)
+            return
         end
+        target = terms[1].id
+    end
+    local terms = M.workspace_terms(name)
+    local next_target = nil
+    for _, t in ipairs(terms) do
+        if t.id ~= target then
+            next_target = t.id
+            break
+        end
+    end
+    M.kill_term(target)
+    if next_target and terminals[next_target] and win_valid(view and view.win) then
+        view.active_id = next_target
+        vim.api.nvim_win_set_buf(view.win, terminals[next_target].buf)
+    elseif win_valid(view and view.win) then
+        -- Last member gone: keep the workspace record, close the view.
+        pcall(vim.api.nvim_win_close, view.win, false)
+        view.win = nil
     end
     refresh_bars()
 end
 
---- Kill every workspace AND terminal session (all projects' sessions +
---- journals). Global clean slate — the alpha dashboard button.
 function M.kill_all_workspaces()
-    for id in pairs(terminals) do
+    for id in pairs(vim.tbl_extend("force", {}, terminals)) do
         M.kill_term(id)
     end
-    for name in pairs(ws_floats) do
+    for name in pairs(ws_views) do
         hide_ws_float(name)
     end
     local n = W.kill_all()
     vim.notify(
-        (n == 0 and "No sessions to kill" or (n .. " terminal/workspace session(s) killed")),
+        (n == 0 and "No terminal processes to kill" or (n .. " workspace terminal(s) killed")),
         vim.log.levels.INFO
     )
     refresh_bars()
 end
 
+--- Kill every terminal belonging to a workspace. Returns process count.
+function M.kill_workspace_terminals(name)
+    local n = 0
+    for id in pairs(vim.tbl_extend("force", {}, terminals)) do
+        if terminals[id].ws == name then
+            M.kill_term(id)
+            n = n + 1
+        end
+    end
+    hide_ws_float(name)
+    return n
+end
+
+--- Open a terminal in a workspace (registry-level, no view side effects).
+--- @return { id, name, created } or nil
+function M.open_in_workspace(ws_name, cmd, opts)
+    opts = opts or {}
+    W.ensure(ws_name)
+    cmd = cmd or vim.o.shell
+    local key = W._safe_window_name(opts.key or cmd)
+
+    if not opts.once then
+        for _, term in pairs(terminals) do
+            if term.ws == ws_name and term.key == key then
+                if ws_views[ws_name] then
+                    ws_views[ws_name].active_id = term.id
+                end
+                return { id = term.id, name = term.key, created = false }
+            end
+        end
+    else
+        local existing = {}
+        for _, term in pairs(terminals) do
+            if term.ws == ws_name then
+                existing[term.key] = true
+            end
+        end
+        local base = key
+        local i = 1
+        while existing[key] do
+            i = i + 1
+            key = base .. "-" .. i
+        end
+    end
+
+    local term = M.create_term(cmd, {
+        key = key,
+        ws = ws_name,
+        cwd = opts.cwd,
+        position = opts.position,
+        title = opts.title,
+        recipe = opts.recipe,
+    })
+    if ws_views[ws_name] then
+        ws_views[ws_name].active_id = term.id
+    end
+    return { id = term.id, name = term.key, created = true }
+end
+
 -- ----------------------------------------------------------------------------
--- TUI Registry (old)
+-- Linking commands
+-- ----------------------------------------------------------------------------
+function M.link_workspace()
+    W.pick_workspace(function(name)
+        local dir = W.link(name, vim.fn.getcwd())
+        vim.notify("Workspace '" .. name .. "' linked to " .. dir, vim.log.levels.INFO)
+    end)
+end
+
+function M.unlink_workspace()
+    W.pick_workspace(function(name)
+        if W.unlink(name) then
+            vim.notify("Workspace '" .. name .. "' unlinked", vim.log.levels.INFO)
+        end
+    end)
+end
+
+function M.open_linked_workspace()
+    local name = W.open_linked()
+    if not name then
+        vim.notify("No workspace linked to " .. vim.fn.getcwd(), vim.log.levels.INFO)
+    end
+    return name
+end
+
+-- ----------------------------------------------------------------------------
+-- TUI registry
 -- ----------------------------------------------------------------------------
 local tui_registry = {}
 
@@ -1036,10 +1111,6 @@ function M.register_tui(name, cmd, position, opts)
     })
 end
 
---- TUI registry picker. Each entry replays the last command + args actually
---- used for it (journal-persisted); the static default is the fallback until
---- you have run it once. Selecting records the effective command, so running
---- e.g. `docker-compose logs -f web` once makes that the replayed command.
 function M.show_tui_registry()
     local entries = {}
     for _, e in ipairs(tui_registry) do
@@ -1068,26 +1139,14 @@ end
 -- ----------------------------------------------------------------------------
 -- Persistence (auto-session hooks + exit)
 -- ----------------------------------------------------------------------------
-
 function M.save_session()
-    -- Upsert the current registry into the journal; untouched entries keep
-    -- their recipes (that's the resurrect for instances not yet re-opened).
     for _, term in pairs(terminals) do
-        -- The real command the user last ran in this instance (published by
-        -- modules/11-tmux-lastcmd.zsh) becomes the resurrect recipe, so a
-        -- terminal that was running `pi` comes back running `pi`.
-        if term.session then
-            local live = W.last_cmd_of(term.session)
-            if live then
-                term.recipe = live
-            end
-        end
         W.upsert_terminal({
             key = term.key,
             cmd = term.cmd,
             recipe = term.recipe,
-            session = term.session,
-            cwd = term.opts.cwd,
+            cwd = term.cwd,
+            ws = term.ws,
             position = term.opts.position,
             title = term.opts.title,
             is_open = term.open,
@@ -1099,9 +1158,10 @@ function M.save_session()
     W.save()
 end
 
+--- Rebuild the registry from the journal. Nothing is spawned eagerly except
+--- the last-active terminal (the float the operator expects to see back);
+--- every other recipe spawns on demand.
 function M.restore_session()
-    -- Rebuild the registry from the saved snapshot WITHOUT clobbering any
-    -- terminals already tracked (guards against double-restore hooks).
     local seen = {}
     for _, t in pairs(terminals) do
         seen[t.key] = true
@@ -1113,27 +1173,15 @@ function M.restore_session()
         if rec.key and rec.key ~= "" and not seen[rec.key] then
             local term = M.create_term(rec.cmd, {
                 key = rec.key,
-                session = rec.session,
                 recipe = rec.recipe,
                 cwd = rec.cwd,
                 position = rec.position,
                 title = rec.title,
+                ws = rec.ws,
             })
             seen[rec.key] = true
             if not first_id then
                 first_id = term.id
-            end
-            -- Smart resurrect: EVERY registered terminal comes back — the
-            -- session is ensured here (respawn replays the real last command
-            -- captured by the shell hook), not lazily on first toggle. This
-            -- is the whole-set restore the old module documented but never
-            -- delivered ("ALL terminals come back on restart").
-            local sess, created = W.ensure_terminal(term.key, term.cmd, term.opts.cwd, term.recipe)
-            if sess then
-                term.session = sess
-                -- Remember that this instance's contents were (re)created so
-                -- the first attach seeds the on-disk scrollback snapshot.
-                term._respawned = created
             end
             if rec.is_open and not first_open_id then
                 first_open_id = term.id
@@ -1141,9 +1189,6 @@ function M.restore_session()
         end
     end
 
-    -- One float is visible (the last-active, else the first that was open,
-    -- else the first restored); the rest are live in the registry and cycle
-    -- with <C-j>/<C-k>.
     local open_key = W.last_active_terminal()
     local open_id = nil
     if open_key then
@@ -1152,66 +1197,43 @@ function M.restore_session()
             open_id = t.id
         end
     end
-    if not open_id then
-        open_id = first_open_id or first_id
-    end
+    open_id = open_id or first_open_id or first_id
 
-    if open_id then
+    -- Auto-show exactly once per editor process. auto-session's
+    -- post_restore_cmds and VimEnter both call this; a second toggle would
+    -- hide the float that the first call just opened.
+    if open_id and not M._restored then
+        M._restored = true
         last_active_id = open_id
         local id = open_id
         vim.schedule(function()
             if terminals[id] then
-                M.toggle(id, nil, true) -- stay in normal mode
+                M.toggle(id, nil, true)
             end
         end)
     end
 end
 
+--- Close views without touching processes (dashboard / session switch).
 function M.cleanup(opts)
     opts = opts or {}
-
     if opts.save then
         M.save_session()
     end
 
-    -- Close windows and DETACH the attach clients (session-manager /
-    -- dashboard flow). The daemon sessions keep running; buffers die with
-    -- the client, re-opens re-attach.
     for _, term in pairs(terminals) do
-        if term.win and vim.api.nvim_win_is_valid(term.win) then
-            pcall(vim.api.nvim_win_close, term.win, false)
-        end
-        term.win = nil
-        term.open = false
-        if term.buf and vim.api.nvim_buf_is_valid(term.buf) then
-            term.detaching = true
-            local chan = vim.b[term.buf].terminal_job_id
-            if chan and chan > 0 then
-                pcall(vim.fn.jobstop, chan)
-            end
-            -- on_exit (detaching) wipes the dead buffer; registry survives.
-        end
+        hide_term_window(term)
     end
-
-    for name in pairs(ws_floats) do
+    for name, view in pairs(ws_views) do
         hide_ws_float(name)
+        view.active_id = nil
     end
 
     if opts.delete_buffers then
-        for id, term in pairs(terminals) do
-            if term.buf and vim.api.nvim_buf_is_valid(term.buf) then
-                pcall(vim.api.nvim_buf_delete, term.buf, { force = true })
-                term.buf = nil
-            end
-            terminals[id] = nil
+        for id in pairs(vim.tbl_extend("force", {}, terminals)) do
+            M.kill_term(id)
         end
         last_active_id = nil
-    end
-
-    if poll_timer then
-        poll_timer:stop()
-        poll_timer:close()
-        poll_timer = nil
     end
 end
 
@@ -1222,7 +1244,6 @@ function M.setup(opts)
     config = vim.tbl_deep_extend("force", config, opts or {})
     W.setup({})
 
-    -- Gruvbox-ish top status bar for terminal popups (no border glyphs).
     local function setup_bar_hl()
         vim.api.nvim_set_hl(0, config.bar_hl, { fg = "#282828", bg = "#83a598", bold = true })
         vim.api.nvim_set_hl(0, "TerminalBarActive", { fg = "#fbf1c7", bg = "#83a598", bold = true })
@@ -1237,16 +1258,13 @@ function M.setup(opts)
 
     _G.Poptui = M.toggle_popup
 
-    -- Register Default TUIs (old list verbatim — the Zellij entry stays as
-    -- the manual escape hatch it always was: a singleton cmd like any TUI).
     M.register_tui("Terminal", vim.o.shell)
-    M.register_tui("Zellij", "zellij attach --create " .. W.project_session_name("primary"))
     M.register_tui("Lazygit", "lazygit")
     M.register_tui("Glow", "glow")
     M.register_tui("Noter", "noter")
     M.register_tui("Aart", "aart")
     M.register_tui("Lazydocker", "lazydocker")
-    M.register_tui("Docker Logs", "docker-compose logs -f")
+    M.register_tui("Docker Logs", "docker compose logs -f")
     M.register_tui("Btop", "btop", nil, { use_theme = false })
     M.register_tui("File Manager", "yazi")
     M.register_tui("Make Run", "make run")
@@ -1255,36 +1273,31 @@ function M.setup(opts)
 
     local group = vim.api.nvim_create_augroup("TerminalManager", { clear = true })
 
-    -- Save, then detach (never kill) on exit. Sessions live in the daemon.
+    -- Recipes are persisted on exit; processes die with the editor (native
+    -- terminal buffers cannot outlive their owning process, by design).
     vim.api.nvim_create_autocmd("VimLeavePre", {
         group = group,
         callback = function()
             M.save_session()
-            M.cleanup({})
         end,
-        desc = "Save terminal registry and detach clients on exit",
+        desc = "Persist terminal recipes on exit",
+    })
+
+    -- Restore the last-active instance once the session has settled.
+    vim.api.nvim_create_autocmd("VimEnter", {
+        group = group,
+        callback = function()
+            vim.schedule(function()
+                M.restore_session()
+            end)
+        end,
+        desc = "Restore terminal registry after session load",
     })
 end
 
 -- ----------------------------------------------------------------------------
--- Keymaps (old surface + workspace feature)
+-- Keymaps
 -- ----------------------------------------------------------------------------
--- <C-t>  : toggle the LAST-ACTIVE terminal (remembers which one before
---          hiding; reopening always restores the one you were last using,
---          never the first). Hiding closes the WINDOW only — the terminal
---          keeps running and scrollback survives.
--- <C-j>  : cycle to the next live terminal (only when one is visible).
--- <C-k>  : cycle to the previous live terminal.
--- <C-n>  : open a NEW terminal instance (own daemon session).
--- <C-d>  : kill the currently visible terminal + pull up the next one
---          (SIGTERM→SIGKILL group teardown; nothing resurrects).
---          NOTE: `<C-d>` is also mapped by smooth-scroll (neoscroll);
---          terminal owns it here, so smooth-scroll's <C-d> is disabled.
--- <leader>tz : open the project's PRIMARY terminal (strict toggle).
--- <leader>tn : new terminal instance.
--- <leader>ts : switch terminal (telescope).
--- <leader>tt : TUI registry (singleton per command).
--- <leader>tw/tN/tK : workspace ("synced terminals") switch/new/kill.
 vim.keymap.set("n", "<C-t>", M.toggle_last_active, { desc = "Terminal: Toggle last-active" })
 vim.keymap.set("n", "<C-j>", M.cycle_next, { desc = "Terminal: Next" })
 vim.keymap.set("n", "<C-k>", M.cycle_prev, { desc = "Terminal: Prev" })
@@ -1298,15 +1311,18 @@ vim.keymap.set("n", "<leader>tn", function()
 end, { desc = "New terminal instance" })
 vim.keymap.set("n", "<leader>ts", M.switch_terminal, { desc = "Switch Terminal" })
 vim.keymap.set("n", "<leader>tt", M.show_tui_registry, { desc = "TUI Registry" })
-vim.keymap.set("n", "<leader>tw", M.switch_workspace, { desc = "Workspaces: Switch (synced terminals)" })
+vim.keymap.set("n", "<leader>tw", M.switch_workspace, { desc = "Workspaces: Switch" })
 vim.keymap.set("n", "<leader>tN", M.new_workspace, { desc = "Workspaces: New" })
-vim.keymap.set("n", "<leader>tK", M.kill_workspace, { desc = "Workspaces: Kill (rigid)" })
+vim.keymap.set("n", "<leader>tK", M.kill_workspace, { desc = "Workspaces: Kill" })
 vim.keymap.set("n", "<leader>tW", function()
     M.new_ws_window(nil, vim.o.shell)
-end, { desc = "Workspaces: New window (shell)" })
-vim.keymap.set("n", "<leader>tC", M.new_ws_window_prompt, { desc = "Workspaces: New window (command)" })
+end, { desc = "Workspaces: New terminal (shell)" })
+vim.keymap.set("n", "<leader>tC", M.new_ws_window_prompt, { desc = "Workspaces: New terminal (command)" })
+vim.keymap.set("n", "<leader>tL", M.link_workspace, { desc = "Workspaces: Link to project cwd" })
+vim.keymap.set("n", "<leader>tU", M.unlink_workspace, { desc = "Workspaces: Unlink" })
+vim.keymap.set("n", "<leader>tO", M.open_linked_workspace, { desc = "Workspaces: Open linked" })
 
--- Singleton TUI keys (old)
+-- Singleton TUI keys
 vim.keymap.set("n", "<leader>jj", function()
     M.toggle("lazygit")
 end, { desc = "Toggle Lazygit" })
@@ -1314,7 +1330,7 @@ vim.keymap.set("n", "<leader>jd", function()
     M.toggle("lazydocker")
 end, { desc = "Toggle Lazydocker" })
 vim.keymap.set("n", "<leader>dl", function()
-    M.toggle("docker-compose logs -f")
+    M.toggle("docker compose logs -f")
 end, { desc = "Docker Compose Logs" })
 vim.keymap.set("n", "<leader>jt", function()
     M.toggle("btop", { use_theme = false })
