@@ -39,6 +39,9 @@ local config = {
     winblend = 0,
     zindex = 50,
     scrollback = 100000,
+    -- Lines of scrollback snapshotted to disk on save/exit and replayed above
+    -- a restored shell (history that survives an editor restart).
+    history_lines = 2000,
     -- Grace (ms) between SIGTERM and SIGKILL when a terminal is killed.
     kill_grace_ms = 100,
 }
@@ -173,6 +176,24 @@ local function alive_ids(scope)
     return ids
 end
 
+--- Every registered instance id in scope (alive or not). Navigation MUST use
+--- this: restored-but-not-yet-spawned terminals are dead by definition, and
+--- filtering them by liveness made them unreachable (they never spawn).
+local function registered_ids(scope)
+    local ids = {}
+    for id, term in pairs(terminals) do
+        local in_scope = true
+        if scope == "global" then
+            in_scope = term.ws == nil
+        end
+        if in_scope then
+            table.insert(ids, id)
+        end
+    end
+    table.sort(ids)
+    return ids
+end
+
 local function index_of(ids, id)
     for i, v in ipairs(ids) do
         if v == id then
@@ -283,19 +304,35 @@ local function spawn(term)
         vim.bo[term.buf].scrollback = config.scrollback
     end)
 
+    local cwd = term.cwd
+    if not cwd or cwd == "" or vim.fn.isdirectory(cwd) == 0 then
+        cwd = vim.fn.getcwd()
+    end
+
     local cmd = term.cmd or vim.o.shell
     local argv
     if is_shell_cmd(cmd) then
-        argv = { cmd }
+        -- A clean editor restart loses native terminal scrollback (processes
+        -- cannot outlive Neovim). Replay the on-disk snapshot above a fresh
+        -- shell, exactly once, so the operator keeps what was on screen.
+        local candidate = W.history_path(cwd, term.key)
+        if vim.fn.filereadable(candidate) == 1 and vim.fn.getfsize(candidate) > 0 then
+            local q = vim.fn.shellescape(candidate)
+            argv =
+                {
+                    "sh",
+                    "-c",
+                    "if [ -s " .. q .. " ]; then cat " .. q .. "; rm -f " .. q .. "; fi; exec " .. vim.fn.shellescape(
+                        cmd
+                    ) .. " -i",
+                }
+        else
+            argv = { cmd }
+        end
     else
         -- Non-interactive command: run through the login shell so the user's
         -- PATH/aliases/env match what a terminal would see, then exit.
         argv = { vim.o.shell, "-lc", cmd }
-    end
-
-    local cwd = term.cwd
-    if not cwd or cwd == "" or vim.fn.isdirectory(cwd) == 0 then
-        cwd = vim.fn.getcwd()
     end
 
     term.dead = false
@@ -331,7 +368,7 @@ local function spawn(term)
         M.toggle(term.id)
     end, { noremap = true, silent = true, buffer = term.buf, desc = "Hide terminal" })
     vim.keymap.set("t", "<C-Esc>", function()
-        -- Leave terminal mode: <C-><C-n> expressed as raw control bytes so
+        -- Leave terminal mode via raw control bytes so
         -- this file stays escape-sequence free.
         vim.api.nvim_feedkeys(string.char(28) .. string.char(14), "n", false)
     end, { noremap = true, silent = true, buffer = term.buf, desc = "Terminal normal mode" })
@@ -609,7 +646,7 @@ function M.toggle_last_active()
         return
     end
 
-    local ids = alive_ids("global")
+    local ids = registered_ids("global")
     if #ids > 0 then
         M.toggle(ids[1])
         return
@@ -649,10 +686,20 @@ local function cycle_registry(dir)
         if ws_name then
             return M.cycle_workspace(ws_name, dir)
         end
-        return
+        -- No popup yet: bring up the last-active (or first registered)
+        -- instance instead of silently doing nothing.
+        local ids = registered_ids("global")
+        if #ids == 0 then
+            return
+        end
+        local target = last_active_id
+        if not target or not terminals[target] then
+            target = ids[1]
+        end
+        return M.toggle(target, nil, true)
     end
 
-    local ids = alive_ids("global")
+    local ids = registered_ids("global")
     local n = #ids
     if n < 2 then
         return
@@ -721,7 +768,7 @@ function M.kill_current()
         return
     end
 
-    local ids = alive_ids("global")
+    local ids = registered_ids("global")
     local n = #ids
     local next_target = nil
     local t_idx = index_of(ids, target)
@@ -1139,8 +1186,34 @@ end
 -- ----------------------------------------------------------------------------
 -- Persistence (auto-session hooks + exit)
 -- ----------------------------------------------------------------------------
+--- Snapshot a terminal buffer's scrollback to disk (plain text, capped).
+local function snapshot_term(term)
+    if not buf_valid(term.buf) or vim.bo[term.buf].buftype ~= "terminal" then
+        return
+    end
+    local lines = vim.api.nvim_buf_get_lines(term.buf, 0, -1, false)
+    if #lines == 0 then
+        return
+    end
+    local first = math.max(1, #lines - config.history_lines + 1)
+    local text = table.concat(vim.list_slice(lines, first, #lines), "\n")
+    if text == "" then
+        return
+    end
+    local path = W.history_path(term.cwd, term.key)
+    local tmp = path .. ".tmp"
+    local f = io.open(tmp, "w")
+    if not f then
+        return
+    end
+    f:write(text)
+    f:close()
+    os.rename(tmp, path)
+end
+
 function M.save_session()
     for _, term in pairs(terminals) do
+        snapshot_term(term)
         W.upsert_terminal({
             key = term.key,
             cmd = term.cmd,

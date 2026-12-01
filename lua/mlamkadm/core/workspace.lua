@@ -643,6 +643,17 @@ function M.set_tui_cmd(name, cmd)
     J.save(j)
 end
 
+--- On-disk scrollback snapshot path for a terminal instance.
+--- Keyed by the terminal's OWN project cwd (not the current cwd), because
+--- save_session may run after the user changed directory.
+function M.history_path(cwd, key)
+    local dir = journal_dir() .. "/history/" .. vim.fn.sha256(cwd or vim.fn.getcwd()):sub(1, 8)
+    if vim.fn.isdirectory(dir) == 0 then
+        vim.fn.mkdir(dir, "p")
+    end
+    return dir .. "/" .. safe_window_name(key) .. ".history"
+end
+
 --- Persist the current truth (called by terminal.save_session).
 function M.save()
     local j = J.load()

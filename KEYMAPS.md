@@ -35,7 +35,10 @@ Each instance is a genuine Neovim terminal buffer (termopen) with 100k lines of
 scrollback. Normal mode behaves like any other buffer — that is the whole point.
 Hide ≠ kill: the process keeps running while Neovim lives. Processes do **not**
 outlive Neovim; the journal persists each recipe (cmd + cwd + workspace) and the
-last-active instance is respawned on restart, the rest spawn lazily on first use.
+last-active instance is respawned on restart, the rest spawn lazily on first use
+(the winbar dots always show every registered instance; `<C-j>`/`<C-k>` spawns the
+next one on demand). Scrollback is snapshotted to disk on save/exit and replayed
+above a restored shell — so the `ls` you left on screen is still there.
 
 ## 🧲 Workspaces (terminal groups + project linking)
 | Key | Action |
