@@ -1,3 +1,12 @@
+-- LSP setup for Neovim 0.12 (vim.lsp.config / vim.lsp.enable).
+--
+-- WHY THIS FILE LOOKS DIFFERENT: mason-lspconfig v2 removed the handlers
+-- table and auto-enables every installed server with its own default config.
+-- The old lspconfig.<server>.setup() handlers were therefore NEVER applied:
+-- clangd ran with vanilla flags, no compile-commands discovery, and every
+-- other server lost its settings. We now disable mason's automatic_enable and
+-- configure servers through vim.lsp.config(), which is the supported path.
+
 return {
     {
         "neovim/nvim-lspconfig",
@@ -7,102 +16,100 @@ return {
             "williamboman/mason-lspconfig.nvim",
             "hrsh7th/cmp-nvim-lsp",
             "folke/neodev.nvim",
-            "b0o/schemastore.nvim", -- Add schemastore dependency
+            "b0o/schemastore.nvim",
         },
         config = function()
-            local lspconfig = require("lspconfig")
-            local mason_lspconfig = require("mason-lspconfig")
-            local cmp_nvim_lsp = require("cmp_nvim_lsp")
-
-            -- Setup Neodev for Lua development
+            -- Neodev: Lua LSP understands the Neovim runtime/API.
             require("neodev").setup()
 
-            -- Default capabilities with nvim-cmp
-            local capabilities = cmp_nvim_lsp.default_capabilities()
-
-            -- Enable folding capabilities for nvim-ufo if used later
+            local capabilities = require("cmp_nvim_lsp").default_capabilities()
             capabilities.textDocument.foldingRange = {
                 dynamicRegistration = false,
                 lineFoldingOnly = true,
             }
 
-            -- GLOBAL LSP KEYMAPS (LspAttach)
-            -- This ensures keymaps work for ANY active LSP, regardless of how it was setup
+            -- Apply capabilities to every server, then merge per-server opts.
+            vim.lsp.config("*", { capabilities = capabilities })
+
+            -- ── Global LSP keymaps (every server) ────────────────────────
             vim.api.nvim_create_autocmd("LspAttach", {
                 group = vim.api.nvim_create_augroup("UserLspConfig", { clear = true }),
                 callback = function(ev)
-                    -- Enable completion triggered by <c-x><c-o>
+                    local function map(mode, lhs, rhs, desc)
+                        vim.keymap.set(mode, lhs, rhs, { buffer = ev.buf, desc = desc })
+                    end
+
                     vim.bo[ev.buf].omnifunc = "v:lua.vim.lsp.omnifunc"
 
                     -- Navigation
-                    vim.keymap.set("n", "gd", vim.lsp.buf.definition, { desc = "Go to Definition", buffer = ev.buf })
-                    vim.keymap.set("n", "gD", vim.lsp.buf.declaration, { desc = "Go to Declaration", buffer = ev.buf })
-                    vim.keymap.set("n", "gr", vim.lsp.buf.references, { desc = "Go to References", buffer = ev.buf })
-                    vim.keymap.set(
-                        "n",
-                        "gi",
-                        vim.lsp.buf.implementation,
-                        { desc = "Go to Implementation", buffer = ev.buf }
-                    )
+                    map("n", "gd", vim.lsp.buf.definition, "Go to Definition")
+                    map("n", "gD", vim.lsp.buf.declaration, "Go to Declaration")
+                    map("n", "gy", vim.lsp.buf.type_definition, "Go to Type Definition")
+                    map("n", "gr", vim.lsp.buf.references, "Go to References")
+                    map("n", "gi", vim.lsp.buf.implementation, "Go to Implementation")
+                    map("n", "<leader>ls", vim.lsp.buf.document_symbol, "LSP: document symbols")
 
                     -- Information
-                    vim.keymap.set("n", "K", vim.lsp.buf.hover, { desc = "Hover Documentation", buffer = ev.buf })
-                    vim.keymap.set(
-                        "i",
-                        "<C-k>",
-                        vim.lsp.buf.signature_help,
-                        { desc = "Signature Help (insert)", buffer = ev.buf }
-                    )
+                    map("n", "K", vim.lsp.buf.hover, "Hover Documentation")
+                    map("i", "<C-k>", vim.lsp.buf.signature_help, "Signature Help (insert)")
 
                     -- Actions
-                    vim.keymap.set("n", "<leader>rn", vim.lsp.buf.rename, { desc = "Rename Symbol", buffer = ev.buf })
-                    vim.keymap.set(
-                        { "n", "v" },
-                        "<leader>ca",
-                        vim.lsp.buf.code_action,
-                        { desc = "Code Action", buffer = ev.buf }
-                    )
+                    map("n", "<leader>rn", vim.lsp.buf.rename, "Rename Symbol")
+                    map({ "n", "v" }, "<leader>ca", vim.lsp.buf.code_action, "Code Action")
+                    map("n", "<leader>lf", function()
+                        require("conform").format({ async = true, lsp_fallback = true })
+                    end, "Format buffer")
 
                     -- Diagnostics
-                    vim.keymap.set(
-                        "n",
-                        "<leader>e",
-                        vim.diagnostic.open_float,
-                        { desc = "Show Diagnostics", buffer = ev.buf }
-                    )
-                    vim.keymap.set(
-                        "n",
-                        "[d",
-                        vim.diagnostic.goto_prev,
-                        { desc = "Previous Diagnostic", buffer = ev.buf }
-                    )
-                    vim.keymap.set("n", "]d", vim.diagnostic.goto_next, { desc = "Next Diagnostic", buffer = ev.buf })
-
-                    -- Error-only navigation
-                    vim.keymap.set("n", "[e", function()
+                    map("n", "<leader>e", vim.diagnostic.open_float, "Show Diagnostics")
+                    map("n", "[d", vim.diagnostic.goto_prev, "Previous Diagnostic")
+                    map("n", "]d", vim.diagnostic.goto_next, "Next Diagnostic")
+                    map("n", "[e", function()
                         vim.diagnostic.goto_prev({ severity = vim.diagnostic.severity.ERROR })
-                    end, { desc = "Prev Error", buffer = ev.buf })
-                    vim.keymap.set("n", "]e", function()
+                    end, "Prev Error")
+                    map("n", "]e", function()
                         vim.diagnostic.goto_next({ severity = vim.diagnostic.severity.ERROR })
-                    end, { desc = "Next Error", buffer = ev.buf })
-
-                    -- Trouble diagnostic list
-                    vim.keymap.set("n", "<leader>dd", function()
+                    end, "Next Error")
+                    map("n", "<leader>dd", function()
                         require("trouble").toggle("diagnostics")
-                    end, { desc = "Trouble: Diagnostics", buffer = ev.buf })
+                    end, "Trouble: Diagnostics")
 
-                    -- Inlay hints toggle
-                    vim.keymap.set("n", "<leader>lh", function()
+                    -- Inlay hints. Default on for C/C++ only: clangd hints are
+                    -- cheap; other servers can be noisy.
+                    local ft = vim.bo[ev.buf].filetype
+                    local c_like = ft == "c" or ft == "cpp" or ft == "objc" or ft == "cuda"
+                    map("n", "<leader>lh", function()
                         if vim.lsp.inlay_hint and vim.lsp.inlay_hint.toggle then
                             vim.lsp.inlay_hint.toggle(0)
                         end
-                    end, { desc = "Toggle Inlay Hints", buffer = ev.buf })
-                    pcall(vim.lsp.inlay_hint.enable, 0, true)
+                    end, "Toggle Inlay Hints")
+                    if c_like and vim.lsp.inlay_hint then
+                        pcall(vim.lsp.inlay_hint.enable, 0, true)
+                    end
                 end,
             })
 
-            -- Setup Mason LSPconfig
-            mason_lspconfig.setup({
+            -- ── Diagnostics ─────────────────────────────────────────────
+            vim.diagnostic.config({
+                virtual_text = { prefix = "●", spacing = 2 },
+                signs = {
+                    text = {
+                        [vim.diagnostic.severity.ERROR] = " ",
+                        [vim.diagnostic.severity.WARN] = " ",
+                        [vim.diagnostic.severity.HINT] = " ",
+                        [vim.diagnostic.severity.INFO] = " ",
+                    },
+                },
+                underline = true,
+                update_in_insert = false,
+                severity_sort = true,
+                float = { border = "rounded", source = "always" },
+                jump = { float = true },
+            })
+
+            -- ── mason-lspconfig: install only, NO auto-enable ────────────
+            require("mason-lspconfig").setup({
+                automatic_enable = false,
                 ensure_installed = {
                     "lua_ls",
                     "pyright",
@@ -116,284 +123,330 @@ return {
                     "gopls",
                     "rust_analyzer",
                     "clangd",
-                    -- "marksman", -- DISABLED: triggers treesitter node:range() crash via diagnostics redraw on Neovim 0.12
-                    -- "jdtls", -- Removed from here, handled by nvim-jdtls in ftplugin/java.lua
                 },
                 automatic_installation = true,
-                handlers = {
-                    -- Default handler
-                    function(server_name)
-                        lspconfig[server_name].setup({
-                            capabilities = capabilities,
-                        })
-                    end,
+            })
 
-                    -- Marksman disabled — triggers treesitter node:range() crash on Neovim 0.12
-                    -- The diagnostic redraw chain (LSP→diagnostics→redraw→treesitter→crash) is unfixable
-                    -- without Neovim-side parser query fixes. Re-enable when parsers are updated.
-                    ["marksman"] = function() end,
+            -- ── Per-server configuration via vim.lsp.config ─────────────
+            local function configure(name, opts)
+                vim.lsp.config(name, opts or {})
+                vim.lsp.enable(name)
+            end
 
-                    -- Specialized handlers
-                    ["lua_ls"] = function()
-                        lspconfig.lua_ls.setup({
-                            capabilities = capabilities,
-                            settings = {
-                                Lua = {
-                                    completion = { callSnippet = "Replace" },
-                                    diagnostics = { globals = { "vim" } },
-                                    workspace = { checkThirdParty = false },
-                                    telemetry = { enable = false },
-                                },
-                            },
-                        })
-                    end,
-
-                    ["jsonls"] = function()
-                        lspconfig.jsonls.setup({
-                            capabilities = capabilities,
-                            settings = {
-                                json = {
-                                    schemas = require("schemastore").json.schemas(),
-                                    validate = { enable = true },
-                                },
-                            },
-                        })
-                    end,
-
-                    ["yamlls"] = function()
-                        lspconfig.yamlls.setup({
-                            capabilities = capabilities,
-                            settings = {
-                                yaml = {
-                                    schemaStore = {
-                                        enable = false,
-                                        url = "",
-                                    },
-                                    schemas = require("schemastore").yaml.schemas(),
-                                },
-                            },
-                        })
-                    end,
-
-                    ["gopls"] = function()
-                        lspconfig.gopls.setup({
-                            capabilities = capabilities,
-                            settings = {
-                                gopls = {
-                                    analyses = {
-                                        unusedparams = true,
-                                    },
-                                    staticcheck = true,
-                                    gofumpt = true,
-                                },
-                            },
-                        })
-                    end,
-
-                    ["rust_analyzer"] = function()
-                        lspconfig.rust_analyzer.setup({
-                            capabilities = capabilities,
-                            settings = {
-                                ["rust-analyzer"] = {
-                                    checkOnSave = {
-                                        command = "clippy",
-                                    },
-                                },
-                            },
-                        })
-                    end,
-
-                    ["clangd"] = function()
-                        local util = require("lspconfig.util")
-
-                        lspconfig.clangd.setup({
-                            capabilities = capabilities,
-                            cmd = {
-                                "clangd",
-                                "--background-index",
-                                "--clang-tidy",
-                                "--header-insertion=iwyu",
-                                "--completion-style=detailed",
-                                "--function-arg-placeholders",
-                                "--fallback-style=llvm",
-                            },
-                            root_dir = function(fname)
-                                return util.root_pattern(
-                                    "compile_commands.json",
-                                    "compile_flags.txt",
-                                    ".clangd",
-                                    ".clang-tidy",
-                                    "CMakeLists.txt",
-                                    "Makefile",
-                                    "configure.ac",
-                                    "configure",
-                                    ".git"
-                                )(fname) or util.path.dirname(fname)
-                            end,
-                            single_file_support = true,
-                            on_new_config = function(new_config, new_root_dir)
-                                local has_db = util.path.exists(util.path.join(new_root_dir, "compile_commands.json"))
-                                local build_db =
-                                    util.path.exists(util.path.join(new_root_dir, "build", "compile_commands.json"))
-                                local cmd = vim.deepcopy(new_config.cmd or { "clangd" })
-
-                                cmd = vim.tbl_filter(function(arg)
-                                    return not vim.startswith(arg, "--compile-commands-dir=")
-                                end, cmd)
-
-                                if not has_db and build_db then
-                                    table.insert(cmd, "--compile-commands-dir=build")
-                                end
-
-                                new_config.cmd = cmd
-                            end,
-                        })
-                    end,
-
-                    ["pyright"] = function()
-                        lspconfig.pyright.setup({
-                            capabilities = capabilities,
-                            settings = {
-                                python = {
-                                    analysis = {
-                                        typeCheckingMode = "basic",
-                                        autoImportCompletions = true,
-                                        useLibraryCodeForTypes = true,
-                                        diagnosticMode = "openFilesOnly",
-                                    },
-                                },
-                            },
-                        })
-                    end,
-
-                    ["ts_ls"] = function()
-                        lspconfig.ts_ls.setup({
-                            capabilities = capabilities,
-                            settings = {
-                                typescript = {
-                                    inlayHints = {
-                                        parameterNames = { enabled = "all" },
-                                        parameterTypes = { enabled = true },
-                                        variableTypes = { enabled = true },
-                                        propertyDeclarationTypes = { enabled = true },
-                                    },
-                                },
-                            },
-                        })
-                    end,
-
-                    ["bashls"] = function()
-                        lspconfig.bashls.setup({
-                            capabilities = capabilities,
-                            settings = {
-                                bashIde = {
-                                    globPattern = "**/*@(.sh|.inc|.bash|.command)",
-                                    highlightParsingErrors = true,
-                                },
-                            },
-                        })
-                    end,
-
-                    ["dockerls"] = function()
-                        lspconfig.dockerls.setup({
-                            capabilities = capabilities,
-                            settings = {
-                                docker = {
-                                    languageserver = {
-                                        formatter = { ignoreMultilineInstructions = true },
-                                    },
-                                },
-                            },
-                        })
-                    end,
-
-                    ["jdtls"] = function()
-                        -- DEBUG: Notify that JDTLS handler is running
-                        vim.notify("Setting up JDTLS with wrapper...", vim.log.levels.INFO)
-
-                        -- Explicitly configuring root directory pattern for better project detection
-                        local root_pattern = require("lspconfig.util").root_pattern
-
-                        -- Use our custom wrapper script that enforces Java 21 environment
-                        local wrapper_script = vim.fn.stdpath("config") .. "/jdtls_wrapper.sh"
-
-                        lspconfig.jdtls.setup({
-                            capabilities = capabilities,
-                            cmd = { wrapper_script },
-                            root_dir = root_pattern("gradlew", "mvnw", ".git", "pom.xml", "build.gradle"),
-                            settings = {
-                                java = {
-                                    signatureHelp = { enabled = true },
-                                    contentProvider = { preferred = "fernflower" },
-                                    configuration = {
-                                        runtimes = {
-                                            {
-                                                name = "JavaSE-17",
-                                                path = "/usr/lib/jvm/java-17-openjdk",
-                                                default = true,
-                                            },
-                                            {
-                                                name = "JavaSE-21",
-                                                path = "/usr/lib/jvm/java-21-openjdk",
-                                            },
-                                        },
-                                    },
-                                    sources = {
-                                        organizeImports = {
-                                            starThreshold = 9999,
-                                            staticStarThreshold = 9999,
-                                        },
-                                    },
-                                },
-                            },
-                        })
-                    end,
+            -- Lua
+            configure("lua_ls", {
+                settings = {
+                    Lua = {
+                        completion = { callSnippet = "Replace" },
+                        diagnostics = { globals = { "vim" } },
+                        workspace = { checkThirdParty = false },
+                        telemetry = { enable = false },
+                    },
                 },
             })
 
-            -- Smelt LSP (optional): activates when `smelt-lsp` is available.
-            if vim.fn.executable("smelt-lsp") == 1 then
-                local util = require("lspconfig.util")
-                local lspconfig_configs = require("lspconfig.configs")
-                if not lspconfig_configs.smeltls then
-                    lspconfig_configs.smeltls = {
-                        default_config = {
-                            cmd = { "smelt-lsp" },
-                            filetypes = { "smelt" },
-                            root_dir = util.root_pattern(".smelt.yml", "smelt.yml", ".git"),
-                            single_file_support = true,
+            -- JSON / YAML schemas
+            configure("jsonls", {
+                settings = {
+                    json = {
+                        schemas = require("schemastore").json.schemas(),
+                        validate = { enable = true },
+                    },
+                },
+            })
+            configure("yamlls", {
+                settings = {
+                    yaml = {
+                        schemaStore = { enable = false, url = "" },
+                        schemas = require("schemastore").yaml.schemas(),
+                    },
+                },
+            })
+
+            -- Go
+            configure("gopls", {
+                settings = {
+                    gopls = {
+                        analyses = { unusedparams = true },
+                        staticcheck = true,
+                        gofumpt = true,
+                    },
+                },
+            })
+
+            -- Rust
+            configure("rust_analyzer", {
+                settings = {
+                    ["rust-analyzer"] = {
+                        checkOnSave = { command = "clippy" },
+                    },
+                },
+            })
+
+            -- Python
+            configure("pyright", {
+                settings = {
+                    python = {
+                        analysis = {
+                            typeCheckingMode = "basic",
+                            autoImportCompletions = true,
+                            useLibraryCodeForTypes = true,
+                            diagnosticMode = "openFilesOnly",
                         },
-                    }
+                    },
+                },
+            })
+
+            -- TypeScript
+            configure("ts_ls", {
+                settings = {
+                    typescript = {
+                        inlayHints = {
+                            parameterNames = { enabled = "all" },
+                            parameterTypes = { enabled = true },
+                            variableTypes = { enabled = true },
+                            propertyDeclarationTypes = { enabled = true },
+                        },
+                    },
+                },
+            })
+
+            -- Shell / Docker
+            configure("bashls", {
+                settings = {
+                    bashIde = {
+                        globPattern = "**/*@(.sh|.inc|.bash|.command)",
+                        highlightParsingErrors = true,
+                    },
+                },
+            })
+            configure("dockerls", {
+                settings = {
+                    docker = {
+                        languageserver = {
+                            formatter = { ignoreMultilineInstructions = true },
+                        },
+                    },
+                },
+            })
+
+            -- ── C/C++: clangd (ergonomics + performance) ────────────────
+            local util = require("lspconfig.util")
+
+            local function find_compile_db(root)
+                if not root or root == "" then
+                    return nil
                 end
-                lspconfig.smeltls.setup({
-                    cmd = { "smelt-lsp" },
-                    filetypes = { "smelt" },
-                    root_dir = util.root_pattern(".smelt.yml", "smelt.yml", ".git"),
-                    capabilities = capabilities,
+                if util.path.exists(util.path.join(root, "compile_commands.json")) then
+                    return root
+                end
+                local candidates = {
+                    "build",
+                    "out",
+                    "builddir",
+                    ".build",
+                    "cmake-build-debug",
+                    "cmake-build-release",
+                    "cmake-build-relwithdebinfo",
+                    "build/Debug",
+                    "build/Release",
+                }
+                for _, sub in ipairs(candidates) do
+                    if util.path.exists(util.path.join(root, sub, "compile_commands.json")) then
+                        return sub
+                    end
+                end
+                return nil
+            end
+
+            local base_clangd = {
+                "clangd",
+                "--background-index",
+                "--background-index-priority=normal",
+                "--header-insertion=never",
+                "--completion-style=detailed",
+                "--function-arg-placeholders=1",
+                "--fallback-style=llvm",
+                "--pch-storage=memory",
+            }
+            if vim.g.cpp_clang_tidy == true then
+                table.insert(base_clangd, "--clang-tidy")
+            end
+
+            vim.lsp.config("clangd", {
+                cmd = base_clangd,
+                -- Deterministic project root. NO dirname fallback: that is what
+                -- used to spawn one clangd per directory.
+                -- nvim 0.12 root_dir signature: function(bufnr, on_dir).
+                -- Returning a string (the old lspconfig v1 contract) silently
+                -- prevents the server from ever starting.
+                root_dir = function(bufnr, on_dir)
+                    local fname = vim.api.nvim_buf_get_name(bufnr)
+                    local root = util.root_pattern(
+                        "compile_commands.json",
+                        "compile_flags.txt",
+                        ".clangd",
+                        ".clang-tidy",
+                        "CMakeLists.txt",
+                        "meson.build",
+                        "build.ninja",
+                        "Makefile",
+                        "configure.ac",
+                        "configure",
+                        ".git"
+                    )(fname)
+                    if root then
+                        on_dir(root)
+                    end
+                end,
+                single_file_support = true,
+                before_init = function(params, config)
+                    -- The runtime resolves root_dir to a string before the
+                    -- client starts; params.rootPath may be vim.NIL.
+                    local root = config.root_dir
+                    if type(root) ~= "string" or root == "" then
+                        root = params and params.rootPath
+                    end
+                    if type(root) ~= "string" or root == "" then
+                        return
+                    end
+                    local db = find_compile_db(root)
+                    local cmd = vim.deepcopy(base_clangd)
+                    if db and db ~= root then
+                        table.insert(cmd, "--compile-commands-dir=" .. db)
+                    end
+                    config.cmd = cmd
+                end,
+                on_attach = function(_client, bufnr)
+                    local function map(lhs, rhs, desc)
+                        vim.keymap.set("n", lhs, rhs, { buffer = bufnr, desc = desc })
+                    end
+                    map("<leader>cS", "<cmd>ClangdSwitchSourceHeader<CR>", "C/C++: switch source/header")
+                    map("<leader>cD", vim.lsp.buf.type_definition, "C/C++: type definition")
+                    map("<leader>cl", function()
+                        vim.diagnostic.open_float({ scope = "line", focusable = false })
+                    end, "C/C++: line diagnostics")
+                end,
+            })
+            vim.lsp.enable("clangd")
+
+            -- ── Java: nvim-jdtls owns the real lifecycle (ftplugin/java.lua),
+            -- but keep a sane vim.lsp.config for manual starts.
+            if vim.fn.executable("jdtls") == 1 then
+                configure("jdtls", {
+                    root_markers = { "gradlew", "mvnw", ".git", "pom.xml", "build.gradle" },
+                    settings = {
+                        java = {
+                            signatureHelp = { enabled = true },
+                            contentProvider = { preferred = "fernflower" },
+                            configuration = {
+                                runtimes = {
+                                    { name = "JavaSE-17", path = "/usr/lib/jvm/java-17-openjdk", default = true },
+                                    { name = "JavaSE-21", path = "/usr/lib/jvm/java-21-openjdk" },
+                                },
+                            },
+                            sources = {
+                                organizeImports = { starThreshold = 9999, staticStarThreshold = 9999 },
+                            },
+                        },
+                    },
                 })
             end
 
-            -- Diagnostic configuration
-            vim.diagnostic.config({
-                virtual_text = {
-                    prefix = "●", -- Could be '■', '▎', 'x'
-                },
-                signs = {
-                    text = {
-                        [vim.diagnostic.severity.ERROR] = " ",
-                        [vim.diagnostic.severity.WARN] = " ",
-                        [vim.diagnostic.severity.HINT] = " ",
-                        [vim.diagnostic.severity.INFO] = " ",
-                    },
-                },
-                underline = true,
-                update_in_insert = false,
-                severity_sort = true,
-                float = {
-                    border = "rounded",
-                    source = "always",
-                },
-            })
+            -- ── Smelt (optional custom server) ──────────────────────────
+            if vim.fn.executable("smelt-lsp") == 1 then
+                vim.lsp.config("smeltls", {
+                    cmd = { "smelt-lsp" },
+                    filetypes = { "smelt" },
+                    root_markers = { ".smelt.yml", "smelt.yml", ".git" },
+                    single_file_support = true,
+                })
+                vim.lsp.enable("smeltls")
+            end
+
+            -- ── Commands ────────────────────────────────────────────────
+            vim.api.nvim_create_user_command("ClangdRestart", function()
+                local clients = vim.lsp.get_clients({ name = "clangd" })
+                if #clients == 0 then
+                    vim.notify("clangd: not attached to any buffer", vim.log.levels.INFO)
+                    return
+                end
+                for _, client in ipairs(clients) do
+                    client:stop(true)
+                end
+                vim.defer_fn(function()
+                    vim.api.nvim_exec_autocmds("FileType", { buffer = 0, modeline = false })
+                    vim.notify("clangd: restarted", vim.log.levels.INFO)
+                end, 200)
+            end, { desc = "Restart clangd for the current buffer" })
+
+            -- Root of a live client: nvim 0.12 exposes root_dir as a method,
+            -- not a string, so prefer root_dir() then workspace_folders.
+            local function resolve_client_root(client)
+                local ok, r = pcall(function()
+                    return client:root_dir()
+                end)
+                if ok and type(r) == "string" and r ~= "" then
+                    return r
+                end
+                local wf = client.workspace_folders and client.workspace_folders[1]
+                if wf and wf.uri then
+                    return vim.uri_to_fname(wf.uri)
+                end
+                local cfg_root = client.config and client.config.root_dir
+                if type(cfg_root) == "string" then
+                    return cfg_root
+                end
+                return nil
+            end
+
+            vim.api.nvim_create_user_command("CppInfo", function()
+                local clients = vim.lsp.get_clients({ name = "clangd" })
+                if #clients == 0 then
+                    print("clangd: not attached")
+                    return
+                end
+                for _, client in ipairs(clients) do
+                    local root = resolve_client_root(client)
+                    local db = find_compile_db(root)
+                    print(
+                        string.format(
+                            "clangd id=%d root=%s compile_db=%s tidy=%s",
+                            client.id,
+                            root or "?",
+                            db or "none (heuristics)",
+                            tostring(vim.g.cpp_clang_tidy == true)
+                        )
+                    )
+                end
+            end, { desc = "Show clangd root / compilation database" })
+
+            vim.api.nvim_create_user_command("CppGenCompileDb", function()
+                if vim.fn.filereadable("CMakeLists.txt") == 0 then
+                    vim.notify("No CMakeLists.txt in cwd", vim.log.levels.WARN)
+                    return
+                end
+                if vim.fn.executable("cmake") == 0 then
+                    vim.notify("cmake not found on PATH", vim.log.levels.ERROR)
+                    return
+                end
+                vim.notify("Generating compile_commands.json in ./build ...", vim.log.levels.INFO)
+                vim.fn.jobstart({ "cmake", "-S", ".", "-B", "build", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON" }, {
+                    on_exit = function(_, code)
+                        if code == 0 then
+                            vim.notify("compile_commands.json ready (./build)", vim.log.levels.INFO)
+                        else
+                            vim.notify("cmake failed (exit " .. code .. ")", vim.log.levels.ERROR)
+                        end
+                    end,
+                })
+            end, { desc = "Export compile_commands.json via CMake" })
+
+            vim.api.nvim_create_user_command("CppTidyToggle", function()
+                vim.g.cpp_clang_tidy = not (vim.g.cpp_clang_tidy == true)
+                vim.cmd("ClangdRestart")
+                vim.notify("clangd --clang-tidy: " .. tostring(vim.g.cpp_clang_tidy), vim.log.levels.INFO)
+            end, { desc = "Toggle clang-tidy for new clangd clients" })
         end,
     },
 

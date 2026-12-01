@@ -80,8 +80,8 @@ map("n", "<leader>Q", function()
     vim.fn.chdir(current_dir)
 
     -- Clean up managed terminal windows/buffers before returning to the dashboard.
-    -- Terminal state was already saved by SessionSave; tmux workspace sessions
-    -- keep running headless in the daemon and re-attach on restore.
+    -- Terminal state was already saved by SessionSave; native terminal buffers
+    -- stay alive (hidden) and the dashboard session is restored on return.
     pcall(function()
         require("mlamkadm.core.terminal").cleanup()
     end)
@@ -125,8 +125,8 @@ end, { desc = "Save session and return to dashboard" })
 -- Note: Plugin-specific mappings are now primarily defined
 -- within their respective plugin configuration files.
 
--- Formatting (LSP) — moved to <leader>lf to avoid conflict with snacks find file
-map("n", "<leader>lf", "<cmd>lua vim.lsp.buf.format({ async = true })<CR>", { desc = "LSP: Format buffer" })
+-- Formatting — conform.nvim (<leader>lf), with LSP fallback configured there.
+map("n", "<leader>lf", "<cmd>Format<CR>", { desc = "Format buffer (conform/LSP)" })
 
 -- Tab Management
 map("n", "<leader>t", ":tabnew<CR>") -- open new tab
