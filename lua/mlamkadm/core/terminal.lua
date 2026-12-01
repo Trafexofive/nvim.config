@@ -1248,13 +1248,31 @@ end
 --- the last-active terminal (the float the operator expects to see back);
 --- every other recipe spawns on demand.
 function M.restore_session()
+    local cwd = vim.fn.fnamemodify(vim.fn.getcwd(), ":p"):gsub("/+$", "")
+    local home = vim.fn.fnamemodify("~", ":p"):gsub("/+$", "")
+    -- Never resurrect home/root as a project (auto-session suppresses them too).
+    if cwd == home or cwd == "/" then
+        return
+    end
+    if M._restored_cwd == cwd then
+        return
+    end
+
+    -- Claim the project BEFORE asking whether state exists: the journal is
+    -- project-scoped, not cwd-scoped.
+    W.set_project(cwd)
+    if not W.has_journal() then
+        return
+    end
+    M._restored_cwd = cwd
+
     local seen = {}
     for _, t in pairs(terminals) do
         seen[t.key] = true
     end
 
     local entries = W.journal_terminals()
-    local first_id, first_open_id = nil, nil
+    local restored = {}
     for _, rec in ipairs(entries) do
         if rec.key and rec.key ~= "" and not seen[rec.key] then
             local term = M.create_term(rec.cmd, {
@@ -1266,32 +1284,41 @@ function M.restore_session()
                 ws = rec.ws,
             })
             seen[rec.key] = true
-            if not first_id then
-                first_id = term.id
-            end
-            if rec.is_open and not first_open_id then
-                first_open_id = term.id
-            end
+            table.insert(restored, term)
         end
     end
 
+    -- EAGER restore: every recorded instance becomes a real running terminal
+    -- immediately (hidden). Lazy "ghosts" made a restored session look like
+    -- only half of it came back, and cycling had to spawn mid-navigation.
+    for _, term in ipairs(restored) do
+        if not is_alive(term) then
+            spawn(term)
+        end
+    end
+
+    -- Show exactly one: the last-active, else the first recorded open one,
+    -- else the first restored.
     local open_key = W.last_active_terminal()
-    local open_id = nil
-    if open_key then
-        local t = get_term_by_key(open_key)
-        if t then
-            open_id = t.id
+    local open_term = open_key and get_term_by_key(open_key) or nil
+    local open_id = open_term and open_term.id or nil
+    if not open_id then
+        for _, rec in ipairs(entries) do
+            local t = get_term_by_key(rec.key)
+            if t and (rec.is_open or (rec.key == open_key)) then
+                open_id = t.id
+                break
+            end
         end
     end
-    open_id = open_id or first_open_id or first_id
+    if not open_id and restored[1] then
+        open_id = restored[1].id
+    end
 
-    -- Auto-show exactly once per editor process. auto-session's
-    -- post_restore_cmds and VimEnter both call this; a second toggle would
-    -- hide the float that the first call just opened.
-    if open_id and not M._restored then
-        M._restored = true
+    if open_id then
         last_active_id = open_id
         local id = open_id
+        -- Defer the float so eager job startup does not race window creation.
         vim.schedule(function()
             if terminals[id] then
                 M.toggle(id, nil, true)
@@ -1329,6 +1356,7 @@ end
 function M.setup(opts)
     config = vim.tbl_deep_extend("force", config, opts or {})
     W.setup({})
+    W.set_project(vim.fn.getcwd())
 
     local function setup_bar_hl()
         vim.api.nvim_set_hl(0, config.bar_hl, { fg = "#282828", bg = "#83a598", bold = true })
@@ -1373,9 +1401,11 @@ function M.setup(opts)
     vim.api.nvim_create_autocmd("VimEnter", {
         group = group,
         callback = function()
-            vim.schedule(function()
+            -- auto-session may still be restoring the project cwd; give its
+            -- post_restore hook the first shot, then act if it did not.
+            vim.defer_fn(function()
                 M.restore_session()
-            end)
+            end, 400)
         end,
         desc = "Restore terminal registry after session load",
     })

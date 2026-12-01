@@ -32,6 +32,31 @@ local config = {
 local journal_cache = nil
 local journal_loaded = false
 local active_ws_name = nil
+-- The project this editor session owns. Sessions are project-scoped: the
+-- journal path must NOT depend on the current cwd (auto-session restores can
+-- change it, and a manual :cd must not relocate the terminal state).
+local project_cwd = nil
+
+local function current_project()
+    return project_cwd or vim.fn.getcwd()
+end
+
+--- Switch the owned project (called by terminal restore on session load).
+--- Invalidates the journal cache so reads hit the right project.
+function M.set_project(cwd)
+    cwd = vim.fn.fnamemodify(vim.fn.expand(cwd or vim.fn.getcwd()), ":p"):gsub("/+$", "")
+    if project_cwd == cwd then
+        return
+    end
+    project_cwd = cwd
+    journal_cache = nil
+    journal_loaded = false
+    active_ws_name = nil
+end
+
+function M.project()
+    return current_project()
+end
 
 -- ----------------------------------------------------------------------------
 -- Small helpers
@@ -99,11 +124,21 @@ local function journal_dir()
 end
 
 local function project_key()
-    return vim.fn.sha256(vim.fn.getcwd()):sub(1, 8)
+    return vim.fn.sha256(current_project()):sub(1, 8)
 end
 
 local function journal_path()
     return journal_dir() .. "/" .. project_key() .. ".json"
+end
+
+--- Does this project already have terminal state on disk?
+function M.has_journal()
+    local f = io.open(journal_path(), "r")
+    if f then
+        f:close()
+        return true
+    end
+    return false
 end
 
 local function legacy_paths()
@@ -118,7 +153,7 @@ end
 local function default_journal()
     return {
         version = 4,
-        cwd = vim.fn.getcwd(),
+        cwd = current_project(),
         terminals = {},
         last_active_terminal = nil,
         tui_cmds = {},
@@ -268,7 +303,7 @@ function J.load()
     decoded.terminals = decoded.terminals or {}
     decoded.tui_cmds = decoded.tui_cmds or {}
     decoded.last_active = decoded.last_active or "primary"
-    decoded.cwd = decoded.cwd or vim.fn.getcwd()
+    decoded.cwd = decoded.cwd or current_project()
     -- Every workspace record must exist implicitly; terminals referencing an
     -- unknown workspace still work (they just have no group view).
     journal_cache = decoded
@@ -657,7 +692,7 @@ end
 --- Persist the current truth (called by terminal.save_session).
 function M.save()
     local j = J.load()
-    j.cwd = vim.fn.getcwd()
+    j.cwd = current_project()
     j.last_active = active_ws_name or j.last_active or "primary"
     J.save(j)
 end
