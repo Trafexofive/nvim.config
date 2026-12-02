@@ -21,6 +21,7 @@
 --     daemons, by design.
 
 local W = require("mlamkadm.core.workspace")
+local D = require("mlamkadm.core.termd")
 
 local M = {}
 
@@ -39,14 +40,6 @@ local config = {
     winblend = 0,
     zindex = 50,
     scrollback = 100000,
-    -- Lines of scrollback snapshotted to disk on save/exit and replayed above
-    -- a restored shell (history that survives an editor restart).
-    history_lines = 2000,
-    -- Reboot durability: journal + scrollback + foreground command snapshot
-    -- interval. A hard shutdown loses at most this window (no VimLeavePre).
-    persist_ms = 5000,
-    -- Grace (ms) between SIGTERM and SIGKILL when a terminal is killed.
-    kill_grace_ms = 100,
 }
 
 -- ----------------------------------------------------------------------------
@@ -77,8 +70,8 @@ local function win_valid(win)
     return win and vim.api.nvim_win_is_valid(win)
 end
 
---- Is this tracked terminal's process actually live?
-local function is_alive(term)
+--- Is an attach client currently bound to a valid terminal buffer?
+local function is_attached(term)
     if not term or term.dead then
         return false
     end
@@ -94,6 +87,18 @@ local function is_alive(term)
         return false
     end
     return info.pty ~= nil and info.pty ~= ""
+end
+
+--- A terminal is live when its termd session is alive; the buffer is only a
+--- client and may be detached/reattached without the process dying.
+local function is_alive(term)
+    if not term then
+        return false
+    end
+    if term.session_alive == false then
+        return false
+    end
+    return term.session_alive == true or is_attached(term)
 end
 
 local function get_term_by_key(key)
@@ -296,60 +301,33 @@ end
 -- Spawn / teardown
 -- ----------------------------------------------------------------------------
 local on_term_exit
---- Process group id of a pid (0 when unknown).
-local function pgid_of(pid)
-    if not pid or pid <= 0 then
-        return nil
-    end
-    local out = vim.fn.system({ "ps", "-o", "pgid=", "-p", tostring(pid) })
-    local n = tonumber(trim(out))
-    return (n and n > 0) and n or nil
+
+--- Stable termd session name for this instance.
+local function session_name(term)
+    local cwd = term.cwd or vim.fn.getcwd()
+    local hash = vim.fn.sha256(cwd):sub(1, 8)
+    local ws = term.ws or "g"
+    local raw = string.format("nvim-%s-%s-%s", hash, ws, term.key)
+    return (raw:gsub("[^%w%-_%.]", "_"))
 end
 
---- argv of a process from /proc, shell-escaped into one command line.
-local function proc_cmdline(pid)
-    local f = io.open("/proc/" .. tostring(pid) .. "/cmdline", "rb")
-    if not f then
-        return nil
+--- Ensure termd owns a live session for this instance. The daemon owns the
+--- process; this buffer is only a raw relay client.
+local function ensure_daemon_session(term)
+    local name = term.session or session_name(term)
+    term.session = name
+    local live = D.live_sessions()[name]
+    if live and live.alive then
+        term.session_alive = true
+        return true
     end
-    local data = f:read("*a") or ""
-    f:close()
-    local parts = {}
-    for token in data:gmatch("([^%z]+)") do
-        table.insert(parts, vim.fn.shellescape(token))
-    end
-    if #parts == 0 then
-        return nil
-    end
-    return table.concat(parts, " ")
-end
-
---- The foreground command running inside a terminal (nil when the shell
---- itself is in the foreground). This is what makes "I launched lazygit/pi/
---- make inside the shell" survive a reboot: the foreground process group is
---- captured, not just the command the instance was created with.
-local function foreground_cmd(term)
-    if not term.pid or term.pid <= 0 then
-        return nil
-    end
-    local shell_pgid = pgid_of(term.pid)
-    local out = vim.fn.system({ "ps", "-o", "tpgid=", "-p", tostring(term.pid) })
-    local tpgid = tonumber(trim(out))
-    if not shell_pgid or not tpgid or tpgid <= 0 or tpgid == shell_pgid then
-        return nil
-    end
-    -- pgrep -g selects by process GROUP id; ps -g is session id (the bug).
-    local pids = vim.fn.system({ "pgrep", "-g", tostring(tpgid) })
-    for line in (pids or ""):gmatch("[^\r\n]+") do
-        local pid = tonumber(trim(line))
-        if pid and pid > 0 then
-            local cmd = proc_cmdline(pid)
-            if cmd and cmd ~= "" then
-                return cmd
-            end
-        end
-    end
-    return nil
+    local cmd = is_shell_cmd(term.cmd) and "" or term.cmd
+    local rows = math.max(10, vim.o.lines - 4)
+    local cols = math.max(20, vim.o.columns - 4)
+    D.create(name, term.cwd or vim.fn.getcwd(), cmd, rows, cols)
+    live = D.live_sessions()[name]
+    term.session_alive = live ~= nil and live.alive or false
+    return term.session_alive
 end
 
 local function spawn(term)
@@ -367,48 +345,19 @@ local function spawn(term)
     if not cwd or cwd == "" or vim.fn.isdirectory(cwd) == 0 then
         cwd = vim.fn.getcwd()
     end
+    term.cwd = cwd
 
-    local cmd = term.cmd or vim.o.shell
-    local restore_recipe = term.pending_recipe
-    term.pending_recipe = nil
-    local argv
-    if is_shell_cmd(cmd) then
-        -- Restore policy for a shell instance:
-        --   * if a foreground command (TUI) was captured, re-run it and drop
-        --     back into an interactive shell when it exits;
-        --   * otherwise replay the on-disk scrollback above a fresh shell.
-        local pre = {}
-        local candidate = W.history_path(cwd, term.key)
-        if restore_recipe and not is_shell_cmd(restore_recipe) then
-            table.insert(pre, restore_recipe)
-            -- The TUI repaints the screen; replaying history would only flash.
-        elseif vim.fn.filereadable(candidate) == 1 and vim.fn.getfsize(candidate) > 0 then
-            local q = vim.fn.shellescape(candidate)
-            table.insert(pre, "if [ -s " .. q .. " ]; then cat " .. q .. "; rm -f " .. q .. "; fi")
-        end
-        if #pre > 0 then
-            argv = {
-                "sh",
-                "-c",
-                table.concat(pre, "; ") .. "; exec " .. vim.fn.shellescape(cmd) .. " -i",
-            }
-        else
-            argv = { cmd }
-        end
-    else
-        -- Non-interactive command: run through the login shell so the user's
-        -- PATH/aliases/env match what a terminal would see, then exit.
-        argv = { vim.o.shell, "-lc", cmd }
+    if not ensure_daemon_session(term) then
+        vim.notify("termd: cannot start session '" .. tostring(term.session) .. "'", vim.log.levels.ERROR)
+        term.dead = true
+        return false
     end
 
     term.dead = false
-    -- Generation guard: a respawn must ignore on_exit from the previous job.
-    -- A stale callback used to close the NEW float right after it appeared.
     term.gen = (term.gen or 0) + 1
     local gen = term.gen
     local ok, job = pcall(vim.api.nvim_buf_call, term.buf, function()
-        return vim.fn.termopen(argv, {
-            cwd = cwd,
+        return vim.fn.termopen(D.attach_cmd(term.session), {
             on_exit = function(_, code)
                 vim.schedule(function()
                     on_term_exit(term.id, gen, code)
@@ -417,100 +366,74 @@ local function spawn(term)
         })
     end)
     if not ok or not job or job <= 0 then
-        vim.notify("failed to start terminal '" .. tostring(term.key) .. "'", vim.log.levels.ERROR)
+        vim.notify("termd: attach failed for '" .. tostring(term.session) .. "'", vim.log.levels.ERROR)
         term.dead = true
         return false
     end
-    term.pid = vim.fn.jobpid(job)
     term.job = job
+    term.attached = true
     term.open = false
-    term.cwd = cwd
-    -- Identify native terminals to the rest of the config (title/statusline).
     vim.b[term.buf].mlamkadm_term_key = term.key
     vim.b[term.buf].mlamkadm_term_ws = term.ws
 
-    -- Buffer-local maps. <C-d> is DELETE (global map); scrolling uses the
-    -- native <C-f>/<C-b> and j/k so the kill key is never shadowed again.
-    local map = { noremap = true, silent = true, buffer = term.buf }
+    -- Terminal mode: only the close key and C-Esc are special. Everything
+    -- else reaches the shell (C-j/C-k/C-n/C-d stay shell keys).
     vim.keymap.set("t", config.close_key, function()
         M.toggle(term.id)
     end, { noremap = true, silent = true, buffer = term.buf, desc = "Hide terminal" })
-    -- Terminal mode: ONLY the close key and C-Esc leave the shell's input
-    -- alone. C-j/C-k/C-n/C-d must reach the shell (newline, kill-line,
-    -- history-next, EOF); management keys belong to normal mode.
     vim.keymap.set("t", "<C-Esc>", function()
-        -- Leave terminal mode via raw control bytes so
-        -- this file stays escape-sequence free.
         vim.api.nvim_feedkeys(string.char(28) .. string.char(14), "n", false)
     end, { noremap = true, silent = true, buffer = term.buf, desc = "Terminal normal mode" })
     return true
 end
 
---- Kill the terminal's whole process tree (SIGTERM -> grace -> SIGKILL),
---- then tear down the buffer. Never kills Neovim's own process group.
+--- Kill the daemon session and the local relay.
 local function kill_process(term)
-    local pid = term.pid
-    if pid and pid > 0 then
-        local pgid = tonumber(trim(vim.fn.system({ "ps", "-o", "pgid=", "-p", tostring(pid) })))
-        local own = tonumber(trim(vim.fn.system({ "ps", "-o", "pgid=", "-p", tostring(vim.fn.getpid()) })))
-        if pgid and pgid > 0 and pgid ~= own then
-            vim.fn.system({ "kill", "-TERM", "-" .. pgid })
-            local deadline = vim.uv.now() + config.kill_grace_ms
-            while vim.uv.now() < deadline do
-                vim.fn.system({ "kill", "-0", "-" .. pgid })
-                if vim.v.shell_error ~= 0 then
-                    break
-                end
-                vim.wait(10)
-            end
-            vim.fn.system({ "kill", "-0", "-" .. pgid })
-            if vim.v.shell_error == 0 then
-                vim.fn.system({ "kill", "-KILL", "-" .. pgid })
-            end
-        else
-            -- Same process group as Neovim: only stop the job's own pty.
-            if term.buf and buf_valid(term.buf) then
-                local chan = vim.b[term.buf].terminal_job_id
-                if chan and chan > 0 then
-                    pcall(vim.fn.jobstop, chan)
-                end
-            end
-        end
-    elseif term.buf and buf_valid(term.buf) then
+    if term.session then
+        D.kill(term.session)
+    end
+    term.session_alive = false
+    if term.buf and buf_valid(term.buf) then
         local chan = vim.b[term.buf].terminal_job_id
         if chan and chan > 0 then
             pcall(vim.fn.jobstop, chan)
         end
     end
-    term.pid = nil
     term.job = nil
+    term.attached = false
+    term.dead = true
 end
 
+--- The attach CLIENT exited. The daemon session may still be alive.
 on_term_exit = function(id, gen, code)
     local term = terminals[id]
     if not term or term.killing then
         return
     end
-    -- Ignore a callback from a job that has already been replaced.
     if gen and term.gen ~= gen then
         return
     end
+    if vim.v.exiting ~= 0 then
+        term.attached = false
+        return
+    end
     term.last_exit = code
-    -- The process ended on its own (e.g. lazygit quit). Keep the registry
-    -- entry + buffer so its output stays readable; the next toggle respawns.
-    term.dead = true
+    term.attached = false
+    local live = D.live_sessions()[term.session]
+    term.session_alive = live ~= nil and live.alive or false
+    if not term.session_alive then
+        term.dead = true
+    end
     if win_valid(term.win) then
         pcall(vim.api.nvim_win_close, term.win, false)
         term.win = nil
     end
     term.open = false
-    -- Workspace view showing this terminal: fall back to the next live one,
-    -- or close the view.
     for name, view in pairs(ws_views) do
         if view.active_id == id then
             local next_id = nil
             for other_id, other in pairs(terminals) do
-                if other.ws == name and other_id ~= id and is_alive(other) then
+                if other.ws == name and other_id ~= id and is_attached(other) then
                     next_id = other_id
                     break
                 end
@@ -575,7 +498,9 @@ local function hide_term_window(term)
 end
 
 local function show_term_float(term, stay_normal)
-    if not is_alive(term) then
+    -- Session liveness is not enough: the buffer is an attach client. If it
+    -- is not attached, (re)attach (which replays the daemon's colored ring).
+    if not is_attached(term) then
         if not spawn(term) then
             return false
         end
@@ -619,6 +544,7 @@ function M.create_term(cmd, opts)
         win = nil,
         open = false,
         dead = true,
+        session_alive = false,
     }
     terminals[id] = term
     return term
@@ -1030,7 +956,7 @@ function M.cycle_workspace(name, dir)
     if view and win_valid(view.win) then
         view.active_id = target
         local term = terminals[target]
-        if not is_alive(term) then
+        if not is_attached(term) then
             spawn(term)
         end
         vim.api.nvim_win_set_buf(view.win, term.buf)
@@ -1292,71 +1218,17 @@ function M.show_tui_registry()
 end
 
 -- ----------------------------------------------------------------------------
--- Persistence (auto-session hooks + exit)
+-- Persistence (UI journal + termd state)
 -- ----------------------------------------------------------------------------
---- Snapshot a terminal buffer's scrollback to disk (plain text, capped).
-local function snapshot_term(term)
-    if not buf_valid(term.buf) or vim.bo[term.buf].buftype ~= "terminal" then
-        return
-    end
-    local tick = vim.api.nvim_buf_get_changedtick(term.buf)
-    if term._history_tick == tick then
-        return
-    end
-    local count = vim.api.nvim_buf_line_count(term.buf)
-    if count == 0 then
-        return
-    end
-    -- Read only the tail we persist, never the whole 100k-line scrollback.
-    local first = math.max(0, count - config.history_lines)
-    local lines = vim.api.nvim_buf_get_lines(term.buf, first, count, false)
-    local text = table.concat(lines, "\n")
-    if text == "" then
-        return
-    end
-    -- Cheap dirty check: unchanged scrollback must not rewrite files every tick.
-    local digest = vim.fn.sha256(text)
-    if term._history_digest == digest then
-        return
-    end
-    term._history_digest = digest
-    term._history_tick = tick
-
-    local path = W.history_path(term.cwd, term.key)
-    local tmp = path .. ".tmp"
-    local f = io.open(tmp, "w")
-    if not f then
-        return
-    end
-    f:write(text)
-    f:close()
-    os.rename(tmp, path)
-end
-
---- Capture the foreground command of a shell instance into its recipe.
-local function update_recipe(term)
-    if is_shell_cmd(term.cmd) then
-        local fg = foreground_cmd(term)
-        if fg then
-            term.recipe = fg
-        else
-            term.recipe = term.cmd
-        end
-    else
-        term.recipe = term.cmd
-    end
-end
-
 function M.save_session()
     for _, term in pairs(terminals) do
-        update_recipe(term)
-        snapshot_term(term)
         W.upsert_terminal({
             key = term.key,
             cmd = term.cmd,
-            recipe = term.recipe,
+            recipe = term.cmd,
             cwd = term.cwd,
             ws = term.ws,
+            session = term.session,
             position = term.opts.position,
             title = term.opts.title,
             is_open = term.open,
@@ -1366,15 +1238,16 @@ function M.save_session()
         W.set_last_active_terminal(terminals[last_active_id].key)
     end
     W.save()
+    -- Persist foreground commands/cwd for a daemon restart (machine reboot).
+    D.snapshot()
 end
 
---- Rebuild the registry from the journal. Nothing is spawned eagerly except
---- the last-active terminal (the float the operator expects to see back);
---- every other recipe spawns on demand.
+--- Rebuild the UI registry from the journal and make termd own every
+--- session. Nothing is attached/shown: C-t summons the last-active, and the
+--- daemon has kept the processes alive across editor restarts.
 function M.restore_session()
     local cwd = vim.fn.fnamemodify(vim.fn.getcwd(), ":p"):gsub("/+$", "")
     local home = vim.fn.fnamemodify("~", ":p"):gsub("/+$", "")
-    -- Never resurrect home/root as a project (auto-session suppresses them too).
     if cwd == home or cwd == "/" then
         return
     end
@@ -1382,13 +1255,17 @@ function M.restore_session()
         return
     end
 
-    -- Claim the project BEFORE asking whether state exists: the journal is
-    -- project-scoped, not cwd-scoped.
     W.set_project(cwd)
     if not W.has_journal() then
         return
     end
     M._restored_cwd = cwd
+
+    D.start()
+    -- Recreate THIS project's sessions that did not survive a daemon/machine
+    -- restart, re-running the captured foreground command (e.g. btop).
+    D.restore("nvim-" .. vim.fn.sha256(cwd):sub(1, 8) .. "-")
+    local live = D.live_sessions()
 
     local seen = {}
     for _, t in pairs(terminals) do
@@ -1401,33 +1278,24 @@ function M.restore_session()
         if rec.key and rec.key ~= "" and not seen[rec.key] then
             local term = M.create_term(rec.cmd, {
                 key = rec.key,
-                recipe = rec.recipe,
                 cwd = rec.cwd,
                 position = rec.position,
                 title = rec.title,
                 ws = rec.ws,
             })
-            -- A shell that had a TUI in the foreground re-launches that TUI
-            -- (then returns to a shell when it exits).
-            if is_shell_cmd(term.cmd) and rec.recipe and not is_shell_cmd(rec.recipe) then
-                term.pending_recipe = rec.recipe
+            term.session = rec.session or session_name(term)
+            local s = live[term.session]
+            term.session_alive = s ~= nil and s.alive or false
+            -- A session the daemon no longer owns (old journal, natural exit)
+            -- is recreated now so restore is complete, not lazy.
+            if not term.session_alive then
+                ensure_daemon_session(term)
             end
             seen[rec.key] = true
             table.insert(restored, term)
         end
     end
 
-    -- EAGER restore: every recorded instance becomes a real running terminal
-    -- immediately (hidden). Lazy "ghosts" made a restored session look like
-    -- only half of it came back, and cycling had to spawn mid-navigation.
-    for _, term in ipairs(restored) do
-        if not is_alive(term) then
-            spawn(term)
-        end
-    end
-
-    -- Show exactly one: the last-active, else the first recorded open one,
-    -- else the first restored.
     local open_key = W.last_active_terminal()
     local open_term = open_key and get_term_by_key(open_key) or nil
     local open_id = open_term and open_term.id or nil
@@ -1443,10 +1311,6 @@ function M.restore_session()
     if not open_id and restored[1] then
         open_id = restored[1].id
     end
-
-    -- Restore everything, but DO NOT auto-open a float. Opening one at
-    -- startup made the first C-t hide it (read as "C-t does not pull it
-    -- up"). C-t now always summons the last-active restored instance.
     if open_id then
         last_active_id = open_id
     end
@@ -1512,8 +1376,7 @@ function M.setup(opts)
 
     local group = vim.api.nvim_create_augroup("TerminalManager", { clear = true })
 
-    -- Recipes are persisted on exit; processes die with the editor (native
-    -- terminal buffers cannot outlive their owning process, by design).
+    -- The daemon keeps processes alive; persist UI state + foreground cmds.
     vim.api.nvim_create_autocmd("VimLeavePre", {
         group = group,
         callback = function()
@@ -1522,22 +1385,9 @@ function M.setup(opts)
         desc = "Persist terminal recipes on exit",
     })
 
-    -- Reboot/crash durability: a hard shutdown never runs VimLeavePre, so
-    -- journal + scrollback + foreground command are snapshotted periodically.
-    if persist_timer then
-        persist_timer:stop()
-        persist_timer:close()
-    end
-    persist_timer = (vim.uv or vim.loop).new_timer()
-    persist_timer:start(
-        config.persist_ms,
-        config.persist_ms,
-        vim.schedule_wrap(function()
-            if next(terminals) ~= nil then
-                M.save_session()
-            end
-        end)
-    )
+    -- termd owns the processes; the UI journal is saved on exit. No periodic
+    -- buffer snapshots, no foreground probing from the editor.
+    D.start()
 
     vim.api.nvim_create_user_command("TerminalDebug", function()
         local out = {
@@ -1549,17 +1399,18 @@ function M.setup(opts)
         for _, t in ipairs(M.list_terminals()) do
             local term = terminals[t.id]
             out[#out + 1] = string.format(
-                "%s id=%d gen=%s alive=%s dead=%s open=%s pid=%s exit=%s cmd=%s recipe=%s ws=%s",
+                "%s id=%d gen=%s alive=%s dead=%s open=%s attached=%s session_alive=%s session=%s exit=%s cmd=%s ws=%s",
                 t.key,
                 t.id,
                 tostring(term and term.gen),
                 tostring(t.alive),
                 tostring(term and term.dead),
                 tostring(t.open),
-                tostring(term and term.pid),
+                tostring(term and term.attached),
+                tostring(term and term.session_alive),
+                tostring(term and term.session),
                 tostring(term and term.last_exit),
                 tostring(term and term.cmd),
-                tostring(term and term.recipe),
                 tostring(term and term.ws)
             )
         end

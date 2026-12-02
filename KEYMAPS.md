@@ -16,10 +16,10 @@ Leader key: `Space`. `Mod` below = Super (niri). Terminal cycling uses `<C-j>/<C
 | `n` / `N` | Next/Prev search match (centered) |
 | `<C-Tab>` | Switch to last buffer |
 
-## 🖥️ Terminal (native Neovim terminals — no tmux)
+## 🖥️ Terminal (termd PTY supervisor — no multiplexer UI)
 | Key | Action |
 |-----|--------|
-| `<C-t>` | Strict toggle of the LAST-ACTIVE terminal — hides the window only; the buffer + process keep running |
+| `<C-t>` | Strict toggle of the LAST-ACTIVE terminal (hide/show; the process stays alive) |
 | `<C-j>` / `<C-k>` | Cycle terminals (normal mode only; terminal mode keeps C-j/C-k for the shell) |
 | `<C-n>` | New terminal instance (normal mode; in terminal mode C-n stays with the shell) |
 | `<C-d>` | Kill current terminal (normal mode). In terminal mode C-d stays the shell EOF; C-t then C-d to delete |
@@ -30,15 +30,19 @@ Leader key: `Space`. `Mod` below = Super (niri). Terminal cycling uses `<C-j>/<C
 | `<leader>ts` | Switch terminal (telescope) |
 | `<leader>tt` | TUI registry (singleton per command — one lazygit per project, forever) |
 | `<leader>jX` | lazygit / lazydocker / btop / yazi / glow etc. — singletons |
+| `:TerminalDebug` | Dump registry (session/alive/attached/open) to /tmp/nvim-term-debug.txt |
 
-Each instance is a genuine Neovim terminal buffer (termopen) with 100k lines of
-scrollback. Normal mode behaves like any other buffer — that is the whole point.
-Hide ≠ kill: the process keeps running while Neovim lives. Processes do **not**
-outlive Neovim; the journal persists each recipe (cmd + cwd + workspace) and the
-last-active instance is respawned on restart, the rest spawn lazily on first use
-(the winbar dots always show every registered instance; `<C-j>`/`<C-k>` spawns the
-next one on demand). Scrollback is snapshotted to disk on save/exit and replayed
-above a restored shell — so the `ls` you left on screen is still there.
+Process ownership lives in **termd** (a minimal C++ PTY supervisor, not tmux). The
+float is a raw attach client: the terminal buffer receives the original byte
+stream, so colors are preserved and normal mode/visual mode behave natively — no
+status bar or screen emulation is layered on top. Hiding or quitting Neovim
+detaches the client but the process keeps running; reattaching replays the raw
+ANSI scrollback. After a **machine reboot**, `termd restore` recreates the session
+and re-runs the captured foreground command (btop/lazygit/pi/...), then returns to
+a shell when it exits.
+
+Backend commands: `termd list|attach|create|kill|restore|snapshot`.
+State/logs: `$XDG_STATE_HOME/termd` (raw per-session logs, colors intact).
 
 ## 🧲 Workspaces (terminal groups + project linking)
 | Key | Action |
@@ -53,7 +57,7 @@ above a restored shell — so the `ls` you left on screen is still there.
 | `<leader>tO` | Open the workspace linked to the current cwd |
 | `:TerminalDebug` | Dump terminal registry (id/gen/alive/pid/last exit/cmd/recipe) to /tmp/nvim-term-debug.txt |
 
-Workspaces are in-process groups, not daemons. Linking stores the project directory
+Workspaces are editor-side groups of daemon-owned sessions. Linking stores the project directory
 in the journal so returning to that project can reopen its workspace with
 `<leader>tO` (and the link is shown in the workspace picker).
 
