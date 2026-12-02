@@ -173,3 +173,17 @@ the project root and common build dirs (build/out/builddir/cmake-build-*).
 | `Mod+Z` | Zen (hide bar) |
 | `Ctrl+Print` | Save region screenshot to disk |
 | `Print` / `Shift+Print` / `Alt+Print` | Region / full / monitor → clipboard |
+
+## Reboot / crash durability
+- Journal, scrollback, and the **foreground command** of every terminal are
+  snapshotted every 5s (`persist_ms`). A hard shutdown (no `VimLeavePre`) loses
+  at most that window.
+- Restore is eager: every recorded instance is a live terminal immediately
+  (hidden), then the last-active is shown. `C-j`/`C-k` switch between live
+  instances, never spawning mid-navigation.
+- TUIs launched *inside* a shell are captured from the terminal's foreground
+  process group and re-launched on restore (then return to an interactive shell
+  when they exit). Shell-only instances replay their scrollback above a fresh
+  shell.
+- `C-t` hides only when the float is the focused window; if focus moved to
+  another window it raises the float instead.

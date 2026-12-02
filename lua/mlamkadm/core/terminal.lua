@@ -42,6 +42,9 @@ local config = {
     -- Lines of scrollback snapshotted to disk on save/exit and replayed above
     -- a restored shell (history that survives an editor restart).
     history_lines = 2000,
+    -- Reboot durability: journal + scrollback + foreground command snapshot
+    -- interval. A hard shutdown loses at most this window (no VimLeavePre).
+    persist_ms = 5000,
     -- Grace (ms) between SIGTERM and SIGKILL when a terminal is killed.
     kill_grace_ms = 100,
 }
@@ -54,6 +57,7 @@ local config = {
 local terminals = {}
 local next_id = 1
 local last_active_id = nil
+local persist_timer = nil
 
 -- Workspace group views: ws_views[name] = { win, active_id }
 local ws_views = {}
@@ -292,6 +296,61 @@ end
 -- Spawn / teardown
 -- ----------------------------------------------------------------------------
 local on_term_exit
+--- Process group id of a pid (0 when unknown).
+local function pgid_of(pid)
+    if not pid or pid <= 0 then
+        return nil
+    end
+    local out = vim.fn.system({ "ps", "-o", "pgid=", "-p", tostring(pid) })
+    local n = tonumber(trim(out))
+    return (n and n > 0) and n or nil
+end
+
+--- argv of a process from /proc, shell-escaped into one command line.
+local function proc_cmdline(pid)
+    local f = io.open("/proc/" .. tostring(pid) .. "/cmdline", "rb")
+    if not f then
+        return nil
+    end
+    local data = f:read("*a") or ""
+    f:close()
+    local parts = {}
+    for token in data:gmatch("([^%z]+)") do
+        table.insert(parts, vim.fn.shellescape(token))
+    end
+    if #parts == 0 then
+        return nil
+    end
+    return table.concat(parts, " ")
+end
+
+--- The foreground command running inside a terminal (nil when the shell
+--- itself is in the foreground). This is what makes "I launched lazygit/pi/
+--- make inside the shell" survive a reboot: the foreground process group is
+--- captured, not just the command the instance was created with.
+local function foreground_cmd(term)
+    if not term.pid or term.pid <= 0 then
+        return nil
+    end
+    local shell_pgid = pgid_of(term.pid)
+    local out = vim.fn.system({ "ps", "-o", "tpgid=", "-p", tostring(term.pid) })
+    local tpgid = tonumber(trim(out))
+    if not shell_pgid or not tpgid or tpgid <= 0 or tpgid == shell_pgid then
+        return nil
+    end
+    -- pgrep -g selects by process GROUP id; ps -g is session id (the bug).
+    local pids = vim.fn.system({ "pgrep", "-g", tostring(tpgid) })
+    for line in (pids or ""):gmatch("[^\r\n]+") do
+        local pid = tonumber(trim(line))
+        if pid and pid > 0 then
+            local cmd = proc_cmdline(pid)
+            if cmd and cmd ~= "" then
+                return cmd
+            end
+        end
+    end
+    return nil
+end
 
 local function spawn(term)
     if buf_valid(term.buf) then
@@ -310,22 +369,29 @@ local function spawn(term)
     end
 
     local cmd = term.cmd or vim.o.shell
+    local restore_recipe = term.pending_recipe
+    term.pending_recipe = nil
     local argv
     if is_shell_cmd(cmd) then
-        -- A clean editor restart loses native terminal scrollback (processes
-        -- cannot outlive Neovim). Replay the on-disk snapshot above a fresh
-        -- shell, exactly once, so the operator keeps what was on screen.
+        -- Restore policy for a shell instance:
+        --   * if a foreground command (TUI) was captured, re-run it and drop
+        --     back into an interactive shell when it exits;
+        --   * otherwise replay the on-disk scrollback above a fresh shell.
+        local pre = {}
         local candidate = W.history_path(cwd, term.key)
-        if vim.fn.filereadable(candidate) == 1 and vim.fn.getfsize(candidate) > 0 then
+        if restore_recipe and not is_shell_cmd(restore_recipe) then
+            table.insert(pre, restore_recipe)
+            -- The TUI repaints the screen; replaying history would only flash.
+        elseif vim.fn.filereadable(candidate) == 1 and vim.fn.getfsize(candidate) > 0 then
             local q = vim.fn.shellescape(candidate)
-            argv =
-                {
-                    "sh",
-                    "-c",
-                    "if [ -s " .. q .. " ]; then cat " .. q .. "; rm -f " .. q .. "; fi; exec " .. vim.fn.shellescape(
-                        cmd
-                    ) .. " -i",
-                }
+            table.insert(pre, "if [ -s " .. q .. " ]; then cat " .. q .. "; rm -f " .. q .. "; fi")
+        end
+        if #pre > 0 then
+            argv = {
+                "sh",
+                "-c",
+                table.concat(pre, "; ") .. "; exec " .. vim.fn.shellescape(cmd) .. " -i",
+            }
         else
             argv = { cmd }
         end
@@ -605,7 +671,14 @@ function M.toggle(id_or_cmd, opts, stay_normal)
     end
 
     if win_valid(term.win) then
-        hide_term_window(term)
+        if term.win == vim.api.nvim_get_current_win() then
+            hide_term_window(term)
+        else
+            vim.api.nvim_set_current_win(term.win)
+            if not stay_normal then
+                vim.cmd("startinsert")
+            end
+        end
         last_active_id = term.id
         return
     end
@@ -640,18 +713,39 @@ end
 
 --- <C-t>: strict toggle of the LAST-ACTIVE terminal.
 function M.toggle_last_active()
+    local cur_win = vim.api.nvim_get_current_win()
+
+    -- Workspace view: hide only when it is the focused window; otherwise
+    -- raise it (a visible float that is not focused must be summoned, not
+    -- hidden — that is the "C-t does nothing" case).
     local ws_name = visible_ws()
     if ws_name then
-        hide_ws_float(ws_name)
-        return
+        local view = ws_views[ws_name]
+        if win_valid(view.win) then
+            if view.win == cur_win then
+                hide_ws_float(ws_name)
+            else
+                vim.api.nvim_set_current_win(view.win)
+                vim.cmd("startinsert")
+            end
+            return
+        end
     end
 
     local visible = visible_id()
     if visible then
         local term = terminals[visible]
-        hide_term_window(term)
-        last_active_id = visible
-        return
+        if term and win_valid(term.win) then
+            if term.win == cur_win then
+                hide_term_window(term)
+                last_active_id = visible
+            else
+                vim.api.nvim_set_current_win(term.win)
+                vim.cmd("startinsert")
+                last_active_id = visible
+            end
+            return
+        end
     end
 
     if last_active_id and terminals[last_active_id] then
@@ -659,7 +753,9 @@ function M.toggle_last_active()
         return
     end
 
-    local ids = registered_ids("global")
+    -- Any registered instance (including workspace members): a session that
+    -- only has workspace terminals must still be reachable from C-t.
+    local ids = registered_ids(nil)
     if #ids > 0 then
         M.toggle(ids[1])
         return
@@ -701,7 +797,7 @@ local function cycle_registry(dir)
         end
         -- No popup yet: bring up the last-active (or first registered)
         -- instance instead of silently doing nothing.
-        local ids = registered_ids("global")
+        local ids = registered_ids(nil)
         if #ids == 0 then
             return
         end
@@ -709,7 +805,7 @@ local function cycle_registry(dir)
         if not target or not terminals[target] then
             target = ids[1]
         end
-        return M.toggle(target, nil, true)
+        return M.toggle(target, nil, false)
     end
 
     local ids = registered_ids("global")
@@ -731,7 +827,7 @@ local function cycle_registry(dir)
         return
     end
     hide_term_window(terminals[cur])
-    M.toggle(target, nil, true)
+    M.toggle(target, nil, false)
 end
 
 function M.cycle_next()
@@ -793,7 +889,7 @@ function M.kill_current()
 
     M.kill_term(target)
     if next_target and terminals[next_target] then
-        M.toggle(next_target, nil, true)
+        M.toggle(next_target, nil, false)
     end
 end
 
@@ -942,6 +1038,7 @@ function M.cycle_workspace(name, dir)
         vim.api.nvim_win_set_buf(view.win, term.buf)
         refresh_bars()
         last_active_id = target
+        vim.cmd("startinsert")
     else
         show_ws_float(name, { active_id = target, stay_normal = true })
     end
@@ -1204,15 +1301,29 @@ local function snapshot_term(term)
     if not buf_valid(term.buf) or vim.bo[term.buf].buftype ~= "terminal" then
         return
     end
-    local lines = vim.api.nvim_buf_get_lines(term.buf, 0, -1, false)
-    if #lines == 0 then
+    local tick = vim.api.nvim_buf_get_changedtick(term.buf)
+    if term._history_tick == tick then
         return
     end
-    local first = math.max(1, #lines - config.history_lines + 1)
-    local text = table.concat(vim.list_slice(lines, first, #lines), "\n")
+    local count = vim.api.nvim_buf_line_count(term.buf)
+    if count == 0 then
+        return
+    end
+    -- Read only the tail we persist, never the whole 100k-line scrollback.
+    local first = math.max(0, count - config.history_lines)
+    local lines = vim.api.nvim_buf_get_lines(term.buf, first, count, false)
+    local text = table.concat(lines, "\n")
     if text == "" then
         return
     end
+    -- Cheap dirty check: unchanged scrollback must not rewrite files every tick.
+    local digest = vim.fn.sha256(text)
+    if term._history_digest == digest then
+        return
+    end
+    term._history_digest = digest
+    term._history_tick = tick
+
     local path = W.history_path(term.cwd, term.key)
     local tmp = path .. ".tmp"
     local f = io.open(tmp, "w")
@@ -1224,8 +1335,23 @@ local function snapshot_term(term)
     os.rename(tmp, path)
 end
 
+--- Capture the foreground command of a shell instance into its recipe.
+local function update_recipe(term)
+    if is_shell_cmd(term.cmd) then
+        local fg = foreground_cmd(term)
+        if fg then
+            term.recipe = fg
+        else
+            term.recipe = term.cmd
+        end
+    else
+        term.recipe = term.cmd
+    end
+end
+
 function M.save_session()
     for _, term in pairs(terminals) do
+        update_recipe(term)
         snapshot_term(term)
         W.upsert_terminal({
             key = term.key,
@@ -1283,6 +1409,11 @@ function M.restore_session()
                 title = rec.title,
                 ws = rec.ws,
             })
+            -- A shell that had a TUI in the foreground re-launches that TUI
+            -- (then returns to a shell when it exits).
+            if is_shell_cmd(term.cmd) and rec.recipe and not is_shell_cmd(rec.recipe) then
+                term.pending_recipe = rec.recipe
+            end
             seen[rec.key] = true
             table.insert(restored, term)
         end
@@ -1396,6 +1527,23 @@ function M.setup(opts)
         end,
         desc = "Persist terminal recipes on exit",
     })
+
+    -- Reboot/crash durability: a hard shutdown never runs VimLeavePre, so
+    -- journal + scrollback + foreground command are snapshotted periodically.
+    if persist_timer then
+        persist_timer:stop()
+        persist_timer:close()
+    end
+    persist_timer = (vim.uv or vim.loop).new_timer()
+    persist_timer:start(
+        config.persist_ms,
+        config.persist_ms,
+        vim.schedule_wrap(function()
+            if next(terminals) ~= nil then
+                M.save_session()
+            end
+        end)
+    )
 
     -- Restore the last-active instance once the session has settled.
     vim.api.nvim_create_autocmd("VimEnter", {
