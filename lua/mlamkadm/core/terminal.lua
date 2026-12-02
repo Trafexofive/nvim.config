@@ -306,7 +306,10 @@ local on_term_exit
 local function session_name(term)
     local cwd = term.cwd or vim.fn.getcwd()
     local hash = vim.fn.sha256(cwd):sub(1, 8)
-    local ws = term.ws or "g"
+    local ws = term.ws
+    if ws == nil or ws == vim.NIL or ws == "" then
+        ws = "g"
+    end
     local raw = string.format("nvim-%s-%s-%s", hash, ws, term.key)
     return (raw:gsub("[^%w%-_%.]", "_"))
 end
@@ -535,13 +538,17 @@ function M.create_term(cmd, opts)
         key = key .. "-" .. id
     end
 
+    local ws = opts.ws
+    if ws == vim.NIL or ws == "" then
+        ws = nil
+    end
     local term = {
         id = id,
         key = key,
         cmd = cmd or vim.o.shell,
         recipe = opts.recipe or cmd or vim.o.shell,
         cwd = opts.cwd,
-        ws = opts.ws,
+        ws = ws,
         opts = opts,
         buf = nil,
         win = nil,
@@ -1284,7 +1291,7 @@ function M.restore_session()
                 cwd = rec.cwd,
                 position = rec.position,
                 title = rec.title,
-                ws = rec.ws,
+                ws = (rec.ws ~= vim.NIL and rec.ws ~= "" and rec.ws) or nil,
             })
             term.session = rec.session or session_name(term)
             if rec.recipe and not is_shell_cmd(rec.recipe) then
