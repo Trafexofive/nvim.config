@@ -22,8 +22,8 @@ Leader key: `Space`. `Mod` below = Super (niri). Terminal cycling uses `<C-j>/<C
 | `<C-t>` | Strict toggle of the LAST-ACTIVE terminal — hides the window only; the buffer + process keep running |
 | `<C-j>` / `<C-k>` | Cycle terminals (wraps; spawns lazily-restored instances on demand; also bound in terminal mode) |
 | `<C-n>` | New terminal instance — **also bound in terminal mode**, so it works right after `<C-t>` |
-| `<C-d>` | Kill current terminal → pull up the next (SIGTERM→grace→SIGKILL). In terminal mode `<C-d>` stays with the shell (EOF) |
-| `<C-d>` / `<C-u>` | **Inside a terminal buffer (normal mode): native half-page scroll** |
+| `<C-d>` | Kill current terminal (normal AND terminal mode). The shell loses C-d EOF — use `exit` or C-Esc then C-d |
+| `<C-f>` / `<C-b>` | Inside a terminal buffer (normal mode): native page scroll; j/k work too |
 | `<C-Esc>` (term mode) | Exit terminal mode — normal mode then gives you hjkl, w/b, gg/G, search (/), and visual select/yank (v/y) |
 | `<leader>tz` | Open the project's PRIMARY terminal (strict toggle, never cycles) |
 | `<leader>tn` | New terminal instance |

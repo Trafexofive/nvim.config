@@ -425,11 +425,9 @@ local function spawn(term)
     vim.b[term.buf].mlamkadm_term_key = term.key
     vim.b[term.buf].mlamkadm_term_ws = term.ws
 
-    -- Buffer-local maps: restore native normal-mode scrolling inside the
-    -- terminal (the global <C-d> kill map must not eat scroll-down here).
+    -- Buffer-local maps. <C-d> is DELETE (global map); scrolling uses the
+    -- native <C-f>/<C-b> and j/k so the kill key is never shadowed again.
     local map = { noremap = true, silent = true, buffer = term.buf }
-    vim.keymap.set("n", "<C-d>", "<C-d>", map)
-    vim.keymap.set("n", "<C-u>", "<C-u>", map)
     vim.keymap.set("t", config.close_key, function()
         M.toggle(term.id)
     end, { noremap = true, silent = true, buffer = term.buf, desc = "Hide terminal" })
@@ -446,6 +444,11 @@ local function spawn(term)
     vim.keymap.set("t", "<C-k>", function()
         M.cycle_prev()
     end, { noremap = true, silent = true, buffer = term.buf, desc = "Previous terminal" })
+    -- Delete from terminal mode too. The shell loses C-d EOF; use the exit
+    -- command or C-Esc then C-d. The kill key must work while focused.
+    vim.keymap.set("t", "<C-d>", function()
+        M.kill_current()
+    end, { noremap = true, silent = true, buffer = term.buf, desc = "Kill terminal" })
     vim.keymap.set("t", "<C-Esc>", function()
         -- Leave terminal mode via raw control bytes so
         -- this file stays escape-sequence free.
