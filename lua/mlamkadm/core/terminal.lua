@@ -435,24 +435,9 @@ local function spawn(term)
     vim.keymap.set("t", config.close_key, function()
         M.toggle(term.id)
     end, { noremap = true, silent = true, buffer = term.buf, desc = "Hide terminal" })
-    -- Terminal-MODE bindings. Opening a terminal starts in insert mode, so a
-    -- normal-mode-only <C-n>/<C-j> map is unreachable exactly when the user
-    -- wants it (typed into the shell instead). <C-d> stays with the shell
-    -- (EOF/logout): hijacking it would make exiting a shell impossible.
-    vim.keymap.set("t", "<C-n>", function()
-        M.new_term(vim.o.shell, {})
-    end, { noremap = true, silent = true, buffer = term.buf, desc = "New terminal instance" })
-    vim.keymap.set("t", "<C-j>", function()
-        M.cycle_next()
-    end, { noremap = true, silent = true, buffer = term.buf, desc = "Next terminal" })
-    vim.keymap.set("t", "<C-k>", function()
-        M.cycle_prev()
-    end, { noremap = true, silent = true, buffer = term.buf, desc = "Previous terminal" })
-    -- Delete from terminal mode too. The shell loses C-d EOF; use the exit
-    -- command or C-Esc then C-d. The kill key must work while focused.
-    vim.keymap.set("t", "<C-d>", function()
-        M.kill_current()
-    end, { noremap = true, silent = true, buffer = term.buf, desc = "Kill terminal" })
+    -- Terminal mode: ONLY the close key and C-Esc leave the shell's input
+    -- alone. C-j/C-k/C-n/C-d must reach the shell (newline, kill-line,
+    -- history-next, EOF); management keys belong to normal mode.
     vim.keymap.set("t", "<C-Esc>", function()
         -- Leave terminal mode via raw control bytes so
         -- this file stays escape-sequence free.
