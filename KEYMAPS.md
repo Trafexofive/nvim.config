@@ -51,6 +51,7 @@ above a restored shell — so the `ls` you left on screen is still there.
 | `<leader>tL` | **Link** the selected workspace to the current project directory |
 | `<leader>tU` | Unlink a workspace |
 | `<leader>tO` | Open the workspace linked to the current cwd |
+| `:TerminalDebug` | Dump terminal registry (id/gen/alive/pid/last exit/cmd/recipe) to /tmp/nvim-term-debug.txt |
 
 Workspaces are in-process groups, not daemons. Linking stores the project directory
 in the journal so returning to that project can reopen its workspace with

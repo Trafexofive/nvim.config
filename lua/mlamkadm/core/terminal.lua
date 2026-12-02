@@ -402,12 +402,16 @@ local function spawn(term)
     end
 
     term.dead = false
+    -- Generation guard: a respawn must ignore on_exit from the previous job.
+    -- A stale callback used to close the NEW float right after it appeared.
+    term.gen = (term.gen or 0) + 1
+    local gen = term.gen
     local ok, job = pcall(vim.api.nvim_buf_call, term.buf, function()
         return vim.fn.termopen(argv, {
             cwd = cwd,
             on_exit = function(_, code)
                 vim.schedule(function()
-                    on_term_exit(term.id, code)
+                    on_term_exit(term.id, gen, code)
                 end)
             end,
         })
@@ -497,11 +501,16 @@ local function kill_process(term)
     term.job = nil
 end
 
-on_term_exit = function(id, _code)
+on_term_exit = function(id, gen, code)
     local term = terminals[id]
     if not term or term.killing then
         return
     end
+    -- Ignore a callback from a job that has already been replaced.
+    if gen and term.gen ~= gen then
+        return
+    end
+    term.last_exit = code
     -- The process ended on its own (e.g. lazygit quit). Keep the registry
     -- entry + buffer so its output stays readable; the next toggle respawns.
     term.dead = true
@@ -848,6 +857,7 @@ function M.kill_term(id)
     end
 
     term.killing = true
+    term.gen = (term.gen or 0) + 1
     hide_term_window(term)
     for _, view in pairs(ws_views) do
         if view.active_id == id then
@@ -1449,15 +1459,11 @@ function M.restore_session()
         open_id = restored[1].id
     end
 
+    -- Restore everything, but DO NOT auto-open a float. Opening one at
+    -- startup made the first C-t hide it (read as "C-t does not pull it
+    -- up"). C-t now always summons the last-active restored instance.
     if open_id then
         last_active_id = open_id
-        local id = open_id
-        -- Defer the float so eager job startup does not race window creation.
-        vim.schedule(function()
-            if terminals[id] then
-                M.toggle(id, nil, true)
-            end
-        end)
     end
 end
 
@@ -1547,6 +1553,35 @@ function M.setup(opts)
             end
         end)
     )
+
+    vim.api.nvim_create_user_command("TerminalDebug", function()
+        local out = {
+            "cwd=" .. vim.fn.getcwd(),
+            "project=" .. W.project(),
+            "restored_cwd=" .. tostring(M._restored_cwd),
+            "persist_timer=" .. tostring(persist_timer ~= nil),
+        }
+        for _, t in ipairs(M.list_terminals()) do
+            local term = terminals[t.id]
+            out[#out + 1] = string.format(
+                "%s id=%d gen=%s alive=%s dead=%s open=%s pid=%s exit=%s cmd=%s recipe=%s ws=%s",
+                t.key,
+                t.id,
+                tostring(term and term.gen),
+                tostring(t.alive),
+                tostring(term and term.dead),
+                tostring(t.open),
+                tostring(term and term.pid),
+                tostring(term and term.last_exit),
+                tostring(term and term.cmd),
+                tostring(term and term.recipe),
+                tostring(term and term.ws)
+            )
+        end
+        local path = "/tmp/nvim-term-debug.txt"
+        vim.fn.writefile(out, path)
+        print("terminal state -> " .. path)
+    end, { desc = "Dump terminal registry state for debugging" })
 
     -- Restore the last-active instance once the session has settled.
     vim.api.nvim_create_autocmd("VimEnter", {
