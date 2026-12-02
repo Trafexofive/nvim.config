@@ -321,7 +321,10 @@ local function ensure_daemon_session(term)
         term.session_alive = true
         return true
     end
-    local cmd = is_shell_cmd(term.cmd) and "" or term.cmd
+    -- First migration from the old native journal: a shell that had a TUI in
+    -- the foreground restores that TUI instead of a bare shell.
+    local cmd = term.restore_cmd or (is_shell_cmd(term.cmd) and "" or term.cmd)
+    term.restore_cmd = nil
     local rows = math.max(10, vim.o.lines - 4)
     local cols = math.max(20, vim.o.columns - 4)
     D.create(name, term.cwd or vim.fn.getcwd(), cmd, rows, cols)
@@ -1284,6 +1287,9 @@ function M.restore_session()
                 ws = rec.ws,
             })
             term.session = rec.session or session_name(term)
+            if rec.recipe and not is_shell_cmd(rec.recipe) then
+                term.restore_cmd = rec.recipe
+            end
             local s = live[term.session]
             term.session_alive = s ~= nil and s.alive or false
             -- A session the daemon no longer owns (old journal, natural exit)
