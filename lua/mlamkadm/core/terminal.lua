@@ -741,6 +741,23 @@ function M.open_primary()
     M.toggle(term.id)
 end
 
+--- Pick the id after (dir=next) or before (dir=prev) cur within ids,
+--- wrapping. A nil/invalid cur picks the first (next) or last (prev).
+local function adjacent_id(ids, cur, dir)
+    local n = #ids
+    if n == 0 then
+        return nil
+    end
+    local idx = cur and index_of(ids, cur)
+    if not idx then
+        return dir == "prev" and ids[n] or ids[1]
+    end
+    if dir == "prev" then
+        return ids[((idx - 2) % n) + 1]
+    end
+    return ids[(idx % n) + 1]
+end
+
 local function cycle_registry(dir)
     local cur = visible_id()
     if not cur then
@@ -748,39 +765,41 @@ local function cycle_registry(dir)
         if ws_name then
             return M.cycle_workspace(ws_name, dir)
         end
-        -- No popup yet: bring up the last-active (or first registered)
-        -- instance instead of silently doing nothing.
+        -- No popup visible: cycle relative to the last-active instance
+        -- (in its own scope) and stay in normal mode. Previously this
+        -- ignored dir entirely and just re-toggled last-active.
         local ids = registered_ids(nil)
         if #ids == 0 then
             return
         end
-        local target = last_active_id
-        if not target or not terminals[target] then
-            target = ids[1]
+        local last = last_active_id and terminals[last_active_id]
+        if last and last.ws then
+            ids = {}
+            for _, t in ipairs(M.workspace_terms(last.ws)) do
+                table.insert(ids, t.id)
+            end
+        elseif last then
+            ids = registered_ids("global")
         end
-        return M.toggle(target, nil, false)
+        local target = adjacent_id(ids, last_active_id, dir)
+        if target then
+            return M.toggle(target, nil, true)
+        end
+        return
     end
 
     local ids = registered_ids("global")
-    local n = #ids
-    if n < 2 then
+    if #ids < 2 then
         return
     end
-    local cur_idx = index_of(ids, cur)
-    if not cur_idx then
+    local target = adjacent_id(ids, cur, dir)
+    if not target or not terminals[target] then
         return
     end
-    local target
-    if dir == "prev" then
-        target = ids[((cur_idx - 2) % n) + 1]
-    else
-        target = ids[(cur_idx % n) + 1]
-    end
-    if not terminals[target] then
-        return
-    end
+    -- Cycling never enters terminal mode: the operator presses C-t/i when
+    -- they actually want to type.
     hide_term_window(terminals[cur])
-    M.toggle(target, nil, false)
+    M.toggle(target, nil, true)
 end
 
 function M.cycle_next()
@@ -994,7 +1013,7 @@ function M.cycle_workspace(name, dir)
         vim.api.nvim_win_set_buf(view.win, term.buf)
         refresh_bars()
         last_active_id = target
-        vim.cmd("startinsert")
+        -- No startinsert: cycling stays in normal mode (see cycle_registry).
     else
         show_ws_float(name, { active_id = target, stay_normal = true })
     end
@@ -1478,8 +1497,10 @@ end
 -- Keymaps
 -- ----------------------------------------------------------------------------
 vim.keymap.set("n", "<C-t>", M.toggle_last_active, { desc = "Terminal: Toggle last-active" })
-vim.keymap.set("n", "<C-j>", M.cycle_next, { desc = "Terminal: Next" })
-vim.keymap.set("n", "<C-k>", M.cycle_prev, { desc = "Terminal: Prev" })
+-- Direction per operator muscle memory: C-j goes to the PREVIOUS terminal,
+-- C-k to the NEXT (dots move right on C-k). Cycling stays in normal mode.
+vim.keymap.set("n", "<C-j>", M.cycle_prev, { desc = "Terminal: Prev (stay normal)" })
+vim.keymap.set("n", "<C-k>", M.cycle_next, { desc = "Terminal: Next (stay normal)" })
 vim.keymap.set("n", "<C-n>", function()
     M.new_term(vim.o.shell, {})
 end, { desc = "Terminal: New instance" })

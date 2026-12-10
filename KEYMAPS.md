@@ -20,7 +20,7 @@ Leader key: `Space`. `Mod` below = Super (niri). Terminal cycling uses `<C-j>/<C
 | Key | Action |
 |-----|--------|
 | `<C-t>` | Strict toggle of the LAST-ACTIVE terminal (hide/show; the process stays alive) |
-| `<C-j>` / `<C-k>` | Cycle terminals (normal mode only; terminal mode keeps C-j/C-k for the shell) |
+| `<C-j>` / `<C-k>` | Cycle terminals: **C-j = previous, C-k = next**, always staying in normal mode (terminal mode keeps C-j/C-k for the shell) |
 | `<C-n>` | New terminal instance (normal mode; in terminal mode C-n stays with the shell) |
 | `<C-d>` | Kill current terminal (normal mode). In terminal mode C-d stays the shell EOF; C-t then C-d to delete |
 | `<C-f>` / `<C-b>` | Inside a terminal buffer (normal mode): native page scroll; j/k work too |
