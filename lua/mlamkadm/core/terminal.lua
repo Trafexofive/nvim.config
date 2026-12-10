@@ -1,25 +1,30 @@
 -- /lua/mlamkadm/core/terminal.lua
--- Terminal Management System — NATIVE Neovim terminals, no tmux.
+-- Terminal Management System -- termd-owned PTYs behind native floats.
 --
 -- Contract:
---   * One terminal INSTANCE per registry entry = one Neovim terminal buffer
---     running the command directly (termopen). Hiding the float closes the
---     WINDOW only: the buffer and the process keep running for the lifetime
---     of this Neovim session.
---   * Because the buffer is a genuine terminal buffer, normal mode behaves
---     like any other buffer: hjkl / w / b / gg / G / <C-d> / <C-u> scroll,
+--   * termd (mlamkadm.core.termd) owns every process and its raw ANSI
+--     scrollback. Each float is a Neovim terminal buffer running
+--     'termd attach <session>' as a raw relay client.
+--   * Hiding the float, or quitting Neovim, only detaches the client:
+--     the process keeps running in the daemon (same PID) and reattach
+--     replays the raw colored scrollback.
+--   * Because the buffer is a genuine terminal buffer, normal mode
+--     behaves like any other buffer: hjkl / w / b / gg / G / page scroll,
 --     visual mode + yank + search all work. Terminal-mode input is one
---     <C-Esc> away.
+--     <C-Esc> away; ONLY <C-t> and <C-Esc> are bound in terminal mode.
 --   * Singleton by key: one lazygit instance per project, forever.
 --   * <C-t> strict toggle of the LAST-ACTIVE terminal (never cycles);
---     <C-j>/<C-k> cycle live terminals; <C-d> kills current then pulls up
---     the next live one (wrapping); <C-n>/<leader>tn spawn a NEW instance.
---   * Workspaces are named GROUPS of instances. The group float displays the
---     active member; its winbar dots + <C-j>/<C-k> cycle members.
---   * Persistence: recipes (cmd + cwd) are journaled. On restart the
---     registry is rebuilt and instances spawn lazily — processes are not
---     daemons, by design.
-
+--     <C-j>/<C-k> cycle (normal mode); <C-d> kills current then pulls up
+--     the next live one; <C-n>/<leader>tn spawn a NEW instance.
+--   * Workspaces are named GROUPS of instances. The group float displays
+--     the active member; its winbar dots + <C-j>/<C-k> cycle members.
+--   * Persistence: the UI registry (key/cmd/cwd/ws/session) is journaled
+--     per project. termd separately persists cwd/command/foreground
+--     command per session, so after a machine reboot 'termd restore'
+--     recreates sessions and re-runs the captured foreground TUI.
+--     Process memory itself cannot survive a reboot (same limit as
+--     tmux/zellij); editor restarts preserve the real process.
+--
 local W = require("mlamkadm.core.workspace")
 local D = require("mlamkadm.core.termd")
 
@@ -301,6 +306,7 @@ end
 -- Spawn / teardown
 -- ----------------------------------------------------------------------------
 local on_term_exit
+local hide_term_window
 
 --- Stable termd session name for this instance.
 local function session_name(term)
@@ -315,11 +321,13 @@ local function session_name(term)
 end
 
 --- Ensure termd owns a live session for this instance. The daemon owns the
---- process; this buffer is only a raw relay client.
-local function ensure_daemon_session(term)
+--- process; this buffer is only a raw relay client. live_map (optional) is
+--- a D.live_sessions() snapshot shared by the caller (restore passes one
+--- map for all terms instead of forking 'termd list' per terminal).
+local function ensure_daemon_session(term, live_map)
     local name = term.session or session_name(term)
     term.session = name
-    local live = D.live_sessions()[name]
+    local live = live_map and live_map[name] or D.live_sessions()[name]
     if live and live.alive then
         term.session_alive = true
         return true
@@ -328,15 +336,27 @@ local function ensure_daemon_session(term)
     -- the foreground restores that TUI instead of a bare shell.
     local cmd = term.restore_cmd or (is_shell_cmd(term.cmd) and "" or term.cmd)
     term.restore_cmd = nil
-    local rows = math.max(10, vim.o.lines - 4)
-    local cols = math.max(20, vim.o.columns - 4)
-    D.create(name, term.cwd or vim.fn.getcwd(), cmd, rows, cols)
+    -- Size the PTY like the float it will be shown in (the attach client
+    -- re-sizes on attach, but a TUI started at lines-4 misrenders first).
+    local rows = math.max(10, math.floor(vim.o.lines * (term.opts.height or config.height)))
+    local cols = math.max(20, math.floor(vim.o.columns * (term.opts.width or config.width)))
+    local out = D.create(name, term.cwd or vim.fn.getcwd(), cmd, rows, cols)
+    if out:find("OK", 1, true) then
+        term.session_alive = true
+        if live_map then
+            live_map[name] = { alive = true }
+        end
+        return true
+    end
     live = D.live_sessions()[name]
     term.session_alive = live ~= nil and live.alive or false
     return term.session_alive
 end
 
 local function spawn(term)
+    if win_valid(term.win) then
+        hide_term_window(term)
+    end
     if buf_valid(term.buf) then
         pcall(vim.api.nvim_buf_delete, term.buf, { force = true })
     end
@@ -495,7 +515,7 @@ local function create_float(term)
     return create_geometry(term.opts.width, term.opts.height, term.opts.position)
 end
 
-local function hide_term_window(term)
+hide_term_window = function(term)
     if win_valid(term.win) then
         pcall(vim.api.nvim_win_close, term.win, false)
     end
@@ -918,7 +938,9 @@ function show_ws_float(name, opts)
     if not term then
         return
     end
-    if not is_alive(term) then
+    -- Same rule as show_term_float: a live daemon session with no attach
+    -- client buffer crashes nvim_win_set_buf/open_win on a nil buffer.
+    if not is_attached(term) then
         if not spawn(term) then
             return
         end
@@ -1079,7 +1101,13 @@ function M.kill_ws_window(name)
     M.kill_term(target)
     if next_target and terminals[next_target] and win_valid(view and view.win) then
         view.active_id = next_target
-        vim.api.nvim_win_set_buf(view.win, terminals[next_target].buf)
+        local nt = terminals[next_target]
+        if not is_attached(nt) then
+            spawn(nt)
+        end
+        if buf_valid(nt.buf) then
+            vim.api.nvim_win_set_buf(view.win, nt.buf)
+        end
     elseif win_valid(view and view.win) then
         -- Last member gone: keep the workspace record, close the view.
         pcall(vim.api.nvim_win_close, view.win, false)
@@ -1302,7 +1330,7 @@ function M.restore_session()
             -- A session the daemon no longer owns (old journal, natural exit)
             -- is recreated now so restore is complete, not lazy.
             if not term.session_alive then
-                ensure_daemon_session(term)
+                ensure_daemon_session(term, live)
             end
             seen[rec.key] = true
             table.insert(restored, term)

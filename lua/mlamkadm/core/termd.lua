@@ -13,12 +13,20 @@ local function bin()
     return "termd"
 end
 
+-- Bounded synchronous call: the editor must never hang indefinitely on a
+-- wedged daemon. vim.system(...):wait(3000) caps every command at 3s.
 local function run(args)
-    local ok, out = pcall(vim.fn.system, args)
-    if not ok then
+    local ok, obj = pcall(vim.system, args, { text = true })
+    if not ok or not obj then
         return ""
     end
-    return out or ""
+    local ok2, res = pcall(function()
+        return obj:wait(3000)
+    end)
+    if not ok2 or not res then
+        return ""
+    end
+    return res.stdout or ""
 end
 
 function M.bin()
