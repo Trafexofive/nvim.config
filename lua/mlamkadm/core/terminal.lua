@@ -376,7 +376,10 @@ local function render_bar(term, active_id)
         right = trunc_disp(right, math.max(12, winw - dots_w - 6))
     end
 
-    local left = string.format("%%#%s#  %s ", config.bar_hl, bar)
+    -- No bar background: dots carry their own highlight; the %= fill
+    -- must be plain (reset to NormalFloat) or the TerminalBar bg would
+    -- stretch across the whole winbar width.
+    local left = "  " .. bar .. "%#NormalFloat#"
     if right ~= "" then
         return left .. "%= %#TerminalBarInfo# " .. right .. " %*"
     end
