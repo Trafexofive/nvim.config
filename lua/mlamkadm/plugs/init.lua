@@ -50,7 +50,8 @@ add_plugin("indent") -- Indentation
 add_plugin("lint") -- Linting
 add_plugin("formatter") -- Formatting
 add_plugin("markdown") -- Markdown
-add_plugin("render-markdown") -- Inline markdown rendering
+add_plugin("render-markdown") -- Inline markdown rendering (DISABLED below while mdrender active)
+add_plugin("mdrender") -- WYSIWYG buffer markdown (kitty) -- Inline markdown rendering
 add_plugin("explorer") -- File explorer
 add_plugin("lazygit") -- LazyGit floating
 add_plugin("session") -- Session management
