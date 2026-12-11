@@ -312,6 +312,8 @@ end
 
 local function snapshot()
     local snap = {
+        sessions = {},
+        loadavg = "—",
         branch = git_branch(),
         cwd = vim.fn.getcwd(),
         terminals = {},
@@ -331,6 +333,25 @@ local function snapshot()
     local ok, D = pcall(require, "mlamkadm.core.termd")
     if ok then
         snap.terminals = terminals_from(D.live_sessions(), snap.cwd)
+    end
+    do
+        local sess_dir = vim.fn.stdpath("data") .. "/sessions"
+        local files = vim.fn.glob(sess_dir .. "/*.vim", false, true)
+        table.sort(files, function(a, b)
+            return vim.fn.getftime(a) > vim.fn.getftime(b)
+        end)
+        for i, f in ipairs(files) do
+            if i > 8 then
+                break
+            end
+            local nm = vim.fn.fnamemodify(f, ":t"):gsub("%.vim$", ""):gsub("%%", "/")
+            snap.sessions[#snap.sessions + 1] = nm
+        end
+        local la = io.open("/proc/loadavg", "r")
+        if la then
+            snap.loadavg = la:read("*l"):match("^(%S+)") or "—"
+            la:close()
+        end
     end
     local home = vim.fn.expand("~")
     for i, f in ipairs(vim.v.oldfiles or {}) do
@@ -358,7 +379,6 @@ local function art_ink_bounds()
             for _, l in ipairs(frame) do
                 local first = l:find("[^%s]")
                 if first then
-                    -- display col of first non-space char (ascii spaces only here)
                     local last = #l:gsub("%s+$", "")
                     if not mn or first - 1 < mn then
                         mn = first - 1
@@ -375,6 +395,7 @@ local function art_ink_bounds()
 end
 
 local ART_BANDS = { "DashArt1", "DashArt2", "DashArt3", "DashArt4" }
+local TABS = { "Start", "Sessions", "Terminals" }
 
 local function render()
     if not st or not vim.api.nvim_buf_is_valid(st.buf) then
@@ -386,6 +407,7 @@ local function render()
     local wide = cols >= 112
     local menu_w = wide and 46 or math.min(52, content_w)
     local insp_w = wide and (content_w - menu_w - 3) or 0
+    st.tab = st.tab or 1
 
     local lines = {}
     local hl = {}
@@ -398,39 +420,60 @@ local function render()
     end
     local mp = string.rep(" ", margin)
 
-    -- Header (cortex topbar pattern): title + subtitle, mode/clock right.
+    -- Header (cortex topbar): accent + title left, clock right.
     local clock = os.date("%H:%M")
     local proj = trunc_to(vim.fn.fnamemodify(vim.fn.getcwd(), ":~"), 40)
-    local subtitle = "bespoke config · " .. proj
-    if st.snap.branch ~= "" then
-        subtitle = subtitle .. " · " .. st.snap.branch
-    end
     local title_txt = "NEOVIM"
     local h1 = add(mp .. "▌ " .. title_txt)
     span(h1, margin, margin + 1, "DashAccent")
     span(h1, margin + 2, margin + 2 + dw(title_txt), "DashTitle")
     local h1full = lines[h1] .. string.rep(" ", math.max(0, cols - dw(lines[h1]) - dw(clock) - margin)) .. clock
     lines[h1] = h1full
+    span(h1, 0, dw(h1full), "DashStripBg")
     span(h1, dw(h1full) - dw(clock), dw(h1full), "DashDim")
+    local subtitle = "bespoke config · " .. proj
+    if st.snap.branch ~= "" then
+        subtitle = subtitle .. " · " .. st.snap.branch
+    end
     local h2 = add(mp .. "  " .. subtitle)
     span(h2, 0, dw(lines[h2]), "DashDim")
 
     -- Chips row: live dot + terminal count + daemon.
     local nterm = #st.snap.terminals
-    local chip = mp .. "  ● live"
-    local crow = add(chip .. "   " .. nterm .. " terminals via termd")
+    local crow = add(mp .. "  ● live   " .. nterm .. " terminals via termd")
     span(crow, margin + 2, margin + 3, "DashOk")
     span(crow, 0, dw(lines[crow]), "DashDim")
     span(crow, margin + 2, margin + 3, "DashOk")
 
-    -- Section rule with embedded label.
-    local label = " start "
-    local rule = mp .. "──" .. label .. string.rep("─", math.max(0, content_w - 2 - dw(label)))
-    local rrow = add(trunc_to(rule, cols - margin))
-    span(rrow, 0, dw(lines[rrow]), "DashDim")
+    -- GameTabs row with block underline under the active tab.
+    local tab_row = add(mp)
+    local tab_spans = {}
+    local tx = margin
+    for i, tname in ipairs(TABS) do
+        local label = " " .. tname .. " "
+        local lw = dw(label)
+        local cur = lines[tab_row] .. label
+        lines[tab_row] = cur
+        local active = i == st.tab
+        span(tab_row, tx, tx + lw, active and "DashTitle" or "DashDim")
+        table.insert(tab_spans, { c0 = tx, c1 = tx + lw, idx = i })
+        tx = tx + lw + 1
+        lines[tab_row] = lines[tab_row] .. " "
+    end
+    st._tab_spans = tab_spans
+    st._tab_row = tab_row
+    local urow = add(mp .. string.rep(" ", tx - margin - 1))
+    for _, sp in ipairs(tab_spans) do
+        if sp.idx == st.tab then
+            span(urow, sp.c0, sp.c1, "DashAccent")
+            lines[urow] = lines[urow]:sub(1, sp.c0)
+                .. string.rep("▀", sp.c1 - sp.c0)
+                .. lines[urow]:sub(sp.c0 + 1 + (sp.c1 - sp.c0))
+        end
+    end
     add("")
 
-    -- Animated ASCII art, centred by ink width, band-coloured.
+    -- Animated ASCII art, centred by ink bounding box, band-coloured.
     st.art_top = #lines + 1
     local ink_min, ink_max = art_ink_bounds()
     local ink_w = ink_max - ink_min
@@ -447,45 +490,115 @@ local function render()
     end
     add("")
 
-    -- Inspector content (wide: side panel; narrow: below the menu).
+    -- Metric cards row (cortex OPEN/NEW/SESS/REG pattern).
+    local cards = {
+        { title = "FIND", sub = "find_files", item = 1 },
+        { title = "RECENT", sub = "oldfiles", item = 2 },
+        { title = "TERMINALS", sub = nterm .. " running", tab = 3 },
+        { title = "SETTINGS", sub = "preferences", item = 11 },
+    }
+    local gap = 3
+    local card_w = math.max(14, math.floor((content_w - gap * (#cards - 1)) / #cards))
+    local card_first = #lines + 1
+    st._card_spans = {}
+    local cx = margin
+    for ci, card in ipairs(cards) do
+        table.insert(st._card_spans, { c0 = cx, c1 = cx + card_w, idx = ci })
+        cx = cx + card_w + gap
+    end
+    st._card_first = card_first
+    for ci, card in ipairs(cards) do
+        local x0 = st._card_spans[ci].c0
+        local l1 = mp .. string.rep(" ", x0 - margin) .. "▌ " .. trunc_to(card.title, card_w - 2)
+        local l2 = mp .. string.rep(" ", x0 - margin) .. "  " .. trunc_to(card.sub, card_w - 2)
+        if ci == 1 then
+            lines[card_first] = l1
+            lines[card_first + 1] = l2
+        else
+            lines[card_first] = pad_to(lines[card_first], x0) .. "▌ " .. trunc_to(card.title, card_w - 2)
+            lines[card_first + 1] = pad_to(lines[card_first + 1], x0) .. "  " .. trunc_to(card.sub, card_w - 2)
+        end
+        span(card_first, x0, x0 + card_w, "DashPanel")
+        span(card_first + 1, x0, x0 + card_w, "DashPanel")
+        span(card_first, x0, x0 + 1, "DashAccent")
+        span(card_first, x0 + 1, x0 + card_w, "DashTitle")
+        span(card_first + 1, x0, x0 + card_w, "DashDim")
+    end
+    add("")
+    add("")
+
+    -- Inspector content per tab.
     local insp = {}
     local function iadd(s)
         insp[#insp + 1] = s
     end
-    iadd("SESSION")
-    iadd("cwd       " .. trunc_to(st.snap.cwd, insp_w ~= 0 and (insp_w - 10) or 40))
-    iadd("branch    " .. (st.snap.branch ~= "" and st.snap.branch or "—"))
-    iadd("terminals")
-    if #st.snap.terminals == 0 then
-        iadd("  (none this project)")
-    else
-        for _, t in ipairs(st.snap.terminals) do
-            local run = t.running ~= "" and t.running or "shell"
-            iadd("  " .. t.key .. " · " .. run .. " · " .. t.size)
+    if st.tab == 2 then
+        iadd("SESSIONS")
+        if #st.snap.sessions == 0 then
+            iadd("  (none saved)")
+        else
+            for _, sname in ipairs(st.snap.sessions) do
+                iadd("  " .. sname)
+            end
         end
-    end
-    iadd("")
-    iadd("")
-    local dirty = st.snap.dirty
-    iadd("SYSTEM")
-    iadd("editor  nvim " .. vim.version().major .. "." .. vim.version().minor .. "." .. vim.version().patch)
-    iadd(
-        "git     "
-            .. (dirty == nil and "—" or dirty < 0 and "—" or dirty == 0 and "clean" or (dirty .. " dirty files"))
-    )
-    iadd("termd   " .. #st.snap.terminals .. " sessions in this project")
-    iadd("")
-    iadd("RECENT")
-    if #st.snap.recent == 0 then
-        iadd("  (none)")
+        iadd("")
+        iadd("open via <leader>sl")
+    elseif st.tab == 3 then
+        iadd("TERMINALS")
+        if #st.snap.terminals == 0 then
+            iadd("  (none this project)")
+        else
+            for _, t in ipairs(st.snap.terminals) do
+                local run = t.running ~= "" and t.running or "shell"
+                iadd("  " .. t.key .. " · " .. run .. " · " .. t.size)
+            end
+        end
+        iadd("")
+        iadd("click a row to jump")
     else
-        for _, f in ipairs(st.snap.recent) do
-            iadd("  " .. f)
+        iadd("SESSION")
+        iadd("cwd       " .. trunc_to(st.snap.cwd, insp_w ~= 0 and (insp_w - 10) or 40))
+        iadd("branch    " .. (st.snap.branch ~= "" and st.snap.branch or "—"))
+        iadd(
+            "dirty     "
+                .. (st.snap.dirty ~= nil and st.snap.dirty >= 0 and tostring(st.snap.dirty) .. " files" or "—")
+        )
+        iadd("terminals")
+        if #st.snap.terminals == 0 then
+            iadd("  (none this project)")
+        else
+            for _, t in ipairs(st.snap.terminals) do
+                local run = t.running ~= "" and t.running or "shell"
+                iadd("  " .. t.key .. " · " .. run .. " · " .. t.size)
+            end
+        end
+        iadd("")
+        local dirty = st.snap.dirty
+        iadd("SYSTEM")
+        iadd("editor  nvim " .. vim.version().major .. "." .. vim.version().minor .. "." .. vim.version().patch)
+        iadd(
+            "git     "
+                .. (
+                    dirty == nil and "—"
+                    or dirty < 0 and "—"
+                    or dirty == 0 and "clean"
+                    or (dirty .. " dirty files")
+                )
+        )
+        iadd("termd   " .. #st.snap.terminals .. " sessions in this project")
+        iadd("loadavg " .. (st.snap.loadavg or "—"))
+        iadd("")
+        iadd("RECENT")
+        if #st.snap.recent == 0 then
+            iadd("  (none)")
+        else
+            for _, f in ipairs(st.snap.recent) do
+                iadd("  " .. f)
+            end
         end
     end
 
-    -- Body: flat panels fill the remaining window height (no dead
-    -- space around a floating list).
+    -- Body: flat menu panel fills remaining height (+ side inspector).
     local menu_first = #lines + 1
     local total_rows = #ITEMS
     if wide then
@@ -515,9 +628,7 @@ local function render()
         end
         local line = mp .. pad_to(left, menu_w)
         if wide then
-            local insp_line = insp[i] or ""
-            local trunc_w = insp_w
-            insp_line = trunc_to(insp_line, trunc_w)
+            local insp_line = trunc_to(insp[i] or "", insp_w)
             span(row, margin + menu_w + 3, margin + menu_w + 3 + dw(insp_line), i == 1 and "DashTitle" or "DashDim")
             line = line .. " │ " .. insp_line
         end
@@ -525,7 +636,7 @@ local function render()
     end
     st.menu_first = menu_first
     st._menu_w = menu_w
-    st._insp_term_first = wide and (menu_first + 4) or nil
+    st._insp_term_first = (wide and st.tab == 3) and (menu_first + 1) or nil
 
     if not wide then
         add("")
@@ -539,7 +650,7 @@ local function render()
 
     add("")
     -- Footer: hints left, counters right (cortex footer pattern).
-    local hints = "j/k navigate · Enter run · single-key shortcuts · wheel/click · q quit"
+    local hints = "j/k navigate · Enter run · Tab tabs · wheel/click · q quit"
     local fright = nterm .. " terminals · " .. clock
     local ftext = mp .. "  " .. trunc_to(hints, math.max(10, cols - dw(fright) - 6))
     local frow = add(pad_to(ftext, math.max(0, cols - dw(fright) - margin)) .. fright)
@@ -724,10 +835,49 @@ function M.open()
     map("<MouseWheelUp>", function()
         move(-2)
     end)
+    local function cycle_tab(dir)
+        st.tab = ((st.tab - 1 + dir) % #TABS) + 1
+        render()
+    end
+    map("<Tab>", function()
+        cycle_tab(1)
+    end)
+    map("<S-Tab>", function()
+        cycle_tab(-1)
+    end)
     map("<MouseLeft>", function()
         local m = vim.fn.getmousepos()
         if m.winid ~= vim.api.nvim_get_current_win() then
             return
+        end
+        if st._tab_row and m.row == st._tab_row and st._tab_spans and m.column > 0 then
+            for _, sp in ipairs(st._tab_spans) do
+                if m.column - 1 >= sp.c0 and m.column - 1 < sp.c1 then
+                    st.tab = sp.idx
+                    render(st)
+                    return
+                end
+            end
+        end
+        if st._card_first and m.row >= st._card_first and m.row <= st._card_first + 1 and st._card_spans then
+            for _, sp in ipairs(st._card_spans) do
+                if m.column - 1 >= sp.c0 and m.column - 1 < sp.c1 then
+                    local ckeys = { "f", "r", nil, "," }
+                    local ckey = ckeys[sp.idx]
+                    if sp.idx == 3 then
+                        st.tab = 3
+                        render(st)
+                    elseif ckey then
+                        for i, it in ipairs(ITEMS) do
+                            if it.key == ckey then
+                                st.sel = i
+                            end
+                        end
+                        activate()
+                    end
+                    return
+                end
+            end
         end
         if st._insp_term_first and m.row >= st._insp_term_first and m.column > (st._menu_w or 0) + 6 then
             local t = st.snap.terminals[m.row - st._insp_term_first + 1]
