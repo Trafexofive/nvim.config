@@ -366,32 +366,37 @@ end
 -- ----------------------------------------------------------------------------
 -- Render
 -- ----------------------------------------------------------------------------
-local ART_INK_BOUNDS = nil
--- Bounding box of actual ink across all frames, so centering is by
--- where the art *is*, not by the (mostly empty) crop rectangle.
-local function art_ink_bounds()
-    if ART_INK_BOUNDS then
-        return ART_INK_BOUNDS[1], ART_INK_BOUNDS[2]
+local ART_CENTER = nil
+-- Average ink centre across all frames: centering by this keeps the
+-- animation's visual mass centred without per-frame jitter.
+local function art_center()
+    if ART_CENTER then
+        return ART_CENTER
     end
-    local mn, mx = nil, 0
+    local sum, n = 0, 0
     if ART then
         for _, frame in ipairs(ART.frames) do
+            local first, last = nil, 0
             for _, l in ipairs(frame) do
-                local first = l:find("[^%s]")
-                if first then
-                    local last = #l:gsub("%s+$", "")
-                    if not mn or first - 1 < mn then
-                        mn = first - 1
+                local f = l:find("[^%s]")
+                if f then
+                    local la = #l:gsub("%s+$", "")
+                    if not first or f - 1 < first then
+                        first = f - 1
                     end
-                    if last > mx then
-                        mx = last
+                    if la > last then
+                        last = la
                     end
                 end
             end
+            if first then
+                sum = sum + (first + last) / 2
+                n = n + 1
+            end
         end
     end
-    ART_INK_BOUNDS = { mn or 0, mx }
-    return ART_INK_BOUNDS[1], ART_INK_BOUNDS[2]
+    ART_CENTER = n > 0 and (sum / n) or 0
+    return ART_CENTER
 end
 
 local ART_BANDS = { "DashArt1", "DashArt2", "DashArt3", "DashArt4" }
@@ -402,12 +407,14 @@ local function render()
         return
     end
     local cols = vim.o.columns
+    local win_h = vim.api.nvim_win_get_height(0)
     local margin = 2
     local content_w = math.max(20, cols - margin * 2)
     local wide = cols >= 112
     local menu_w = wide and 46 or math.min(52, content_w)
     local insp_w = wide and (content_w - menu_w - 3) or 0
     st.tab = st.tab or 1
+    st.menu_scroll = st.menu_scroll or 1
 
     local lines = {}
     local hl = {}
@@ -420,112 +427,125 @@ local function render()
     end
     local mp = string.rep(" ", margin)
 
-    -- Header (cortex topbar): accent + title left, clock right.
+    -- Header strip (full-width bg): accent + title left, clock right.
     local clock = os.date("%H:%M")
     local proj = trunc_to(vim.fn.fnamemodify(vim.fn.getcwd(), ":~"), 40)
     local title_txt = "NEOVIM"
-    local h1 = add(mp .. "▌ " .. title_txt)
+    local h1text = mp .. "▌ " .. title_txt
+    local h1 =
+        add(pad_to(h1text .. string.rep(" ", math.max(0, cols - dw(h1text) - dw(clock) - margin)) .. clock, cols))
+    span(h1, 0, cols, "DashStripBg")
     span(h1, margin, margin + 1, "DashAccent")
     span(h1, margin + 2, margin + 2 + dw(title_txt), "DashTitle")
-    local h1full = lines[h1] .. string.rep(" ", math.max(0, cols - dw(lines[h1]) - dw(clock) - margin)) .. clock
-    lines[h1] = h1full
-    span(h1, 0, dw(h1full), "DashStripBg")
-    span(h1, dw(h1full) - dw(clock), dw(h1full), "DashDim")
+    span(h1, cols - dw(clock), cols, "DashDim")
     local subtitle = "bespoke config · " .. proj
     if st.snap.branch ~= "" then
         subtitle = subtitle .. " · " .. st.snap.branch
     end
     local h2 = add(mp .. "  " .. subtitle)
     span(h2, 0, dw(lines[h2]), "DashDim")
-
-    -- Chips row: live dot + terminal count + daemon.
     local nterm = #st.snap.terminals
     local crow = add(mp .. "  ● live   " .. nterm .. " terminals via termd")
     span(crow, margin + 2, margin + 3, "DashOk")
     span(crow, 0, dw(lines[crow]), "DashDim")
     span(crow, margin + 2, margin + 3, "DashOk")
 
-    -- GameTabs row with block underline under the active tab.
-    local tab_row = add(mp)
-    local tab_spans = {}
-    local tx = margin
-    for i, tname in ipairs(TABS) do
-        local label = " " .. tname .. " "
-        local lw = dw(label)
-        local cur = lines[tab_row] .. label
-        lines[tab_row] = cur
-        local active = i == st.tab
-        span(tab_row, tx, tx + lw, active and "DashTitle" or "DashDim")
-        table.insert(tab_spans, { c0 = tx, c1 = tx + lw, idx = i })
-        tx = tx + lw + 1
-        lines[tab_row] = lines[tab_row] .. " "
-    end
-    st._tab_spans = tab_spans
-    st._tab_row = tab_row
-    local urow = add(mp .. string.rep(" ", tx - margin - 1))
-    for _, sp in ipairs(tab_spans) do
-        if sp.idx == st.tab then
-            span(urow, sp.c0, sp.c1, "DashAccent")
-            lines[urow] = lines[urow]:sub(1, sp.c0)
-                .. string.rep("▀", sp.c1 - sp.c0)
-                .. lines[urow]:sub(sp.c0 + 1 + (sp.c1 - sp.c0))
+    -- GameTabs row with block underline (hidden on tiny screens).
+    st._tab_spans = nil
+    st._tab_row = nil
+    if cols >= 50 then
+        local tab_row = add(mp)
+        local tab_spans = {}
+        local tx = margin
+        for i, tname in ipairs(TABS) do
+            local label = " " .. tname .. " "
+            local lw = dw(label)
+            lines[tab_row] = lines[tab_row] .. label .. " "
+            span(tab_row, tx, tx + lw, i == st.tab and "DashTitle" or "DashDim")
+            table.insert(tab_spans, { c0 = tx, c1 = tx + lw, idx = i })
+            tx = tx + lw + 1
+        end
+        st._tab_spans = tab_spans
+        st._tab_row = tab_row
+        local urow = add(mp .. string.rep(" ", tx - margin - 1))
+        for _, sp in ipairs(tab_spans) do
+            if sp.idx == st.tab then
+                span(urow, sp.c0, sp.c1, "DashAccent")
+                lines[urow] = lines[urow]:sub(1, sp.c0)
+                    .. string.rep("▀", sp.c1 - sp.c0)
+                    .. lines[urow]:sub(sp.c0 + 1 + (sp.c1 - sp.c0))
+            end
         end
     end
     add("")
 
-    -- Animated ASCII art, centred by ink bounding box, band-coloured.
-    st.art_top = #lines + 1
-    local ink_min, ink_max = art_ink_bounds()
-    local ink_w = ink_max - ink_min
-    st.art_pad = math.max(0, math.floor((cols - ink_w) / 2) - ink_min)
-    local frame = (ART and ART.frames[st.frame]) or { "✧ neovim" }
-    for i, l in ipairs(frame) do
-        if l ~= "" then
-            local row = add(string.rep(" ", st.art_pad) .. l)
-            span(row, math.max(0, st.art_pad - 2), st.art_pad + ink_w + 2, "DashPanel")
-            span(row, st.art_pad, st.art_pad + dw(l), ART_BANDS[((i - 1) % 4) + 1])
-        else
-            add("")
-        end
+    -- Animated ASCII art: height adapts to the window (hidden when tiny).
+    local art_h = 10
+    if win_h < 30 then
+        art_h = 0
+    elseif win_h < 38 then
+        art_h = 6
+    elseif win_h < 48 then
+        art_h = 8
     end
-    add("")
+    st._art_h = art_h
+    st._art_off = math.floor((10 - art_h) / 2)
+    if art_h > 0 and ART then
+        st.art_top = #lines + 1
+        local center = art_center()
+        st.art_pad = math.max(0, math.floor(cols / 2 - center))
+        st.art_ink_w = 60
+        local frame = ART.frames[st.frame]
+        for i = st._art_off + 1, st._art_off + art_h do
+            local l = frame[i] or ""
+            if l ~= "" then
+                local row = add(string.rep(" ", st.art_pad) .. l)
+                span(row, math.max(0, st.art_pad - 2), st.art_pad + 62, "DashPanel")
+                span(row, st.art_pad, st.art_pad + dw(l), ART_BANDS[((i - 1) % 4) + 1])
+            else
+                add("")
+            end
+        end
+        add("")
+    end
 
-    -- Metric cards row (cortex OPEN/NEW/SESS/REG pattern).
-    local cards = {
-        { title = "FIND", sub = "find_files", item = 1 },
-        { title = "RECENT", sub = "oldfiles", item = 2 },
-        { title = "TERMINALS", sub = nterm .. " running", tab = 3 },
-        { title = "SETTINGS", sub = "preferences", item = 11 },
-    }
-    local gap = 3
-    local card_w = math.max(14, math.floor((content_w - gap * (#cards - 1)) / #cards))
-    local card_first = #lines + 1
-    st._card_spans = {}
-    local cx = margin
-    for ci, card in ipairs(cards) do
-        table.insert(st._card_spans, { c0 = cx, c1 = cx + card_w, idx = ci })
-        cx = cx + card_w + gap
-    end
-    st._card_first = card_first
-    for ci, card in ipairs(cards) do
-        local x0 = st._card_spans[ci].c0
-        local l1 = mp .. string.rep(" ", x0 - margin) .. "▌ " .. trunc_to(card.title, card_w - 2)
-        local l2 = mp .. string.rep(" ", x0 - margin) .. "  " .. trunc_to(card.sub, card_w - 2)
-        if ci == 1 then
-            lines[card_first] = l1
-            lines[card_first + 1] = l2
-        else
-            lines[card_first] = pad_to(lines[card_first], x0) .. "▌ " .. trunc_to(card.title, card_w - 2)
-            lines[card_first + 1] = pad_to(lines[card_first + 1], x0) .. "  " .. trunc_to(card.sub, card_w - 2)
+    -- Metric cards row (hidden when narrow/short).
+    st._card_spans = nil
+    st._card_first = nil
+    if cols >= 70 and win_h >= 32 then
+        local cards = {
+            { title = "FIND", sub = "find_files", item = 1 },
+            { title = "RECENT", sub = "oldfiles", item = 2 },
+            { title = "TERMINALS", sub = nterm .. " running", tab = 3 },
+            { title = "SETTINGS", sub = "preferences", item = 11 },
+        }
+        local gap = 3
+        local card_w = math.max(14, math.floor((content_w - gap * (#cards - 1)) / #cards))
+        local card_first = #lines + 1
+        st._card_spans = {}
+        local cx = margin
+        for ci = 1, #cards do
+            table.insert(st._card_spans, { c0 = cx, c1 = cx + card_w, idx = ci })
+            cx = cx + card_w + gap
         end
-        span(card_first, x0, x0 + card_w, "DashPanel")
-        span(card_first + 1, x0, x0 + card_w, "DashPanel")
-        span(card_first, x0, x0 + 1, "DashAccent")
-        span(card_first, x0 + 1, x0 + card_w, "DashTitle")
-        span(card_first + 1, x0, x0 + card_w, "DashDim")
+        st._card_first = card_first
+        local row1 = mp
+        local row2 = mp
+        for ci, card in ipairs(cards) do
+            local x0 = st._card_spans[ci].c0
+            row1 = pad_to(row1, x0) .. "▌ " .. trunc_to(card.title, card_w - 2)
+            row2 = pad_to(row2, x0) .. "  " .. trunc_to(card.sub, card_w - 2)
+            span(card_first, x0, x0 + card_w, "DashPanel")
+            span(card_first + 1, x0, x0 + card_w, "DashPanel")
+            span(card_first, x0, x0 + 1, "DashAccent")
+            span(card_first, x0 + 1, x0 + card_w, "DashTitle")
+            span(card_first + 1, x0, x0 + card_w, "DashDim")
+        end
+        add(row1)
+        add(row2)
+        add("")
+        add("")
     end
-    add("")
-    add("")
 
     -- Inspector content per tab.
     local insp = {}
@@ -598,29 +618,32 @@ local function render()
         end
     end
 
-    -- Body: flat menu panel fills remaining height (+ side inspector).
+    -- Body: panels fill exactly the remaining height; menu scrolls.
     local menu_first = #lines + 1
-    local total_rows = #ITEMS
-    if wide then
-        total_rows = math.max(total_rows, #insp, vim.o.lines - #lines - 3)
+    local footer_rows = 2 -- blank + footer
+    local body_h = math.max(1, win_h - #lines - footer_rows + 1)
+    if st.sel < st.menu_scroll then
+        st.menu_scroll = st.sel
+    elseif st.sel > st.menu_scroll + body_h - 1 then
+        st.menu_scroll = st.sel - body_h + 1
     end
-    for i = 1, total_rows do
+    st.menu_scroll = math.max(1, math.min(st.menu_scroll, math.max(1, #ITEMS - body_h + 1)))
+    for bi = 1, body_h do
         local row = #lines + 1
-        local item = ITEMS[i]
+        local idx = st.menu_scroll + bi - 1
+        local item = ITEMS[idx]
         local left = ""
         if item then
-            local sel = i == st.sel
+            local sel = idx == st.sel
             local accent = sel and "▌" or " "
             local icon = " " .. item.icon .. " "
             local key_txt = "[" .. item.key .. "]"
             local label_w = menu_w - 2 - dw(icon) - dw(key_txt) - 2
             left = string.format("%s%s%s %s", accent, icon, pad_to(item.label, math.max(8, label_w)), key_txt)
             left = trunc_to(left, menu_w)
+            span(row, margin, margin + menu_w, sel and "DashSel" or "DashPanel")
             if sel then
-                span(row, margin, margin + dw(left), "DashSel")
                 span(row, margin, margin + 1, "DashAccent")
-            else
-                span(row, margin, margin + dw(left), "DashPanel")
             end
             span(row, margin + dw(left) - dw(key_txt), margin + dw(left), "DashKey")
         else
@@ -628,8 +651,15 @@ local function render()
         end
         local line = mp .. pad_to(left, menu_w)
         if wide then
-            local insp_line = trunc_to(insp[i] or "", insp_w)
-            span(row, margin + menu_w + 3, margin + menu_w + 3 + dw(insp_line), i == 1 and "DashTitle" or "DashDim")
+            local insp_line = trunc_to(insp[bi] or "", insp_w)
+            if insp_line ~= "" then
+                span(
+                    row,
+                    margin + menu_w + 3,
+                    margin + menu_w + 3 + dw(insp_line),
+                    bi == 1 and "DashTitle" or "DashDim"
+                )
+            end
             line = line .. " │ " .. insp_line
         end
         add(line)
@@ -639,21 +669,27 @@ local function render()
     st._insp_term_first = (wide and st.tab == 3) and (menu_first + 1) or nil
 
     if not wide then
-        add("")
-        local srow = add(mp .. "SESSION")
-        span(srow, 0, dw(lines[srow]), "DashTitle")
-        for i = 2, math.min(#insp, 8) do
-            local l = add(mp .. trunc_to(insp[i], content_w))
-            span(l, 0, dw(lines[l]), "DashDim")
+        -- Compact session line under the menu when there's room.
+        if #lines < win_h - 4 then
+            add("")
+            local srow = add(mp .. "SESSION")
+            span(srow, 0, dw(lines[srow]), "DashTitle")
+            for i = 2, math.min(#insp, 5) do
+                if #lines >= win_h - 3 then
+                    break
+                end
+                local l = add(mp .. trunc_to(insp[i], content_w))
+                span(l, 0, dw(lines[l]), "DashDim")
+            end
         end
     end
 
-    add("")
-    -- Footer: hints left, counters right (cortex footer pattern).
+    -- Footer strip (full-width bg): hints left, counters right.
     local hints = "j/k navigate · Enter run · Tab tabs · wheel/click · q quit"
     local fright = nterm .. " terminals · " .. clock
-    local ftext = mp .. "  " .. trunc_to(hints, math.max(10, cols - dw(fright) - 6))
-    local frow = add(pad_to(ftext, math.max(0, cols - dw(fright) - margin)) .. fright)
+    local ftext = mp .. "  " .. trunc_to(hints, math.max(10, cols - dw(fright) - 9))
+    local frow = add(pad_to(ftext, cols - dw(fright) - margin) .. fright)
+    span(frow, 0, cols, "DashStripBg")
     span(frow, 0, dw(lines[frow]), "DashDim")
 
     vim.bo[st.buf].modifiable = true
@@ -673,7 +709,7 @@ local function render()
         end
     end
     if vim.api.nvim_get_current_buf() == st.buf then
-        pcall(vim.api.nvim_win_set_cursor, 0, { math.min(menu_first + st.sel - 1, #lines), 0 })
+        pcall(vim.api.nvim_win_set_cursor, 0, { math.min(menu_first + st.sel - st.menu_scroll, #lines), 0 })
     end
 end
 
@@ -684,35 +720,39 @@ local function redraw_art()
     if vim.api.nvim_get_current_buf() ~= st.buf or not vim.api.nvim_buf_is_valid(st.buf) then
         return
     end
+    if not st._art_h or st._art_h == 0 then
+        return
+    end
     st.frame = (st.frame % #ART.frames) + 1
     local frame = ART.frames[st.frame]
     local top = st.art_top
-    if not top or top + #frame - 1 > vim.api.nvim_buf_line_count(st.buf) then
+    local off = st._art_off or 0
+    local cnt = st._art_h
+    if not top or top + cnt - 1 > vim.api.nvim_buf_line_count(st.buf) then
         return
     end
     local padded = {}
-    for _, l in ipairs(frame) do
-        padded[#padded + 1] = string.rep(" ", st.art_pad or 0) .. l
+    for i = off + 1, off + cnt do
+        padded[#padded + 1] = string.rep(" ", st.art_pad or 0) .. (frame[i] or "")
     end
     vim.bo[st.buf].modifiable = true
-    pcall(vim.api.nvim_buf_set_lines, st.buf, top - 1, top - 1 + #frame, false, padded)
+    pcall(vim.api.nvim_buf_set_lines, st.buf, top - 1, top - 1 + #padded, false, padded)
     vim.bo[st.buf].modifiable = false
     -- set_lines destroys extmarks on replaced lines: re-apply backdrop
     -- panel + per-band art colors every frame.
-    pcall(vim.api.nvim_buf_clear_namespace, st.buf, st.ns, top - 1, top - 1 + #frame)
+    pcall(vim.api.nvim_buf_clear_namespace, st.buf, st.ns, top - 1, top - 1 + #padded)
     local pad = st.art_pad or 0
-    local ink_w = ART_INK_BOUNDS and (ART_INK_BOUNDS[2] - ART_INK_BOUNDS[1]) or 60
     for i, l in ipairs(padded) do
         local row0 = top + i - 2
         pcall(vim.api.nvim_buf_set_extmark, st.buf, st.ns, row0, math.max(0, pad - 2), {
-            end_col = math.min(#l, pad + ink_w + 2),
+            end_col = math.min(#l, pad + 62),
             hl_group = "DashPanel",
             priority = 5,
         })
-        if frame[i] ~= "" then
+        if frame[off + i] ~= "" then
             pcall(vim.api.nvim_buf_set_extmark, st.buf, st.ns, row0, pad, {
                 end_col = #l,
-                hl_group = ART_BANDS[((i - 1) % 4) + 1],
+                hl_group = ART_BANDS[((off + i - 1) % 4) + 1],
                 priority = 10,
             })
         end
@@ -772,6 +812,7 @@ function M.open()
     st = {
         buf = buf,
         sel = 1,
+        menu_scroll = 1,
         frame = 1,
         tick = 0,
         ns = vim.api.nvim_create_namespace("mlamkadm_dashboard"),
@@ -892,7 +933,7 @@ function M.open()
             end
             return
         end
-        local idx = m.row - (st.menu_first or 0) + 1
+        local idx = (st.menu_scroll or 1) + m.row - (st.menu_first or 0) - 1
         if idx >= 1 and idx <= #ITEMS then
             if st.sel == idx then
                 activate()
