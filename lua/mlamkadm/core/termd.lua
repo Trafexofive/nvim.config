@@ -46,24 +46,51 @@ function M.start()
     return true
 end
 
---- name -> { pid, alive, size, fg }
-function M.live_sessions()
-    local out = run({ bin(), "list" })
+local function parse_list(out)
     local map = {}
-    for line in out:gmatch("[^\r\n]+") do
+    for line in (out or ""):gmatch("[^\r\n]+") do
         if line:sub(1, 2) == "S\t" then
             local name, pid, alive, size, fg = line:match("^S\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t(.*)$")
             if name then
+                local decoded = fg
+                if fg and fg ~= "" then
+                    local ok, d = pcall(vim.base64.decode, fg)
+                    if ok and d then
+                        decoded = d
+                    end
+                end
                 map[name] = {
                     pid = tonumber(pid),
                     alive = alive == "1",
                     size = size,
-                    fg = fg,
+                    fg = decoded,
                 }
             end
         end
     end
     return map
+end
+
+--- name -> { pid, alive, size, fg } (fg base64-decoded; "" when the shell
+--- itself is foreground)
+function M.live_sessions()
+    return parse_list(run({ bin(), "list" }))
+end
+
+--- Async variant: cb(map) scheduled on the main loop. Never blocks.
+function M.live_sessions_async(cb)
+    local ok, obj = pcall(vim.system, { bin(), "list" }, { text = true }, function(res)
+        local map = parse_list(res and res.stdout or "")
+        vim.schedule(function()
+            cb(map)
+        end)
+    end)
+    if not ok then
+        vim.schedule(function()
+            cb({})
+        end)
+    end
+    return ok
 end
 
 function M.create(name, cwd, command, rows, cols)

@@ -67,7 +67,9 @@ end
 local terminals = {}
 local next_id = 1
 local last_active_id = nil
-local persist_timer = nil
+local bar_timer = nil
+local live_cache = {}
+local live_fetching = false
 
 -- Workspace group views: ws_views[name] = { win, active_id }
 local ws_views = {}
@@ -273,6 +275,70 @@ end
 -- ----------------------------------------------------------------------------
 -- Winbar (dots: one per live terminal in scope, active highlighted)
 -- ----------------------------------------------------------------------------
+local function trunc_disp(str, width)
+    if vim.fn.strdisplaywidth(str) <= width then
+        return str
+    end
+    local out, w = "", 0
+    for ch in str:gmatch(".") do
+        local cw = vim.fn.strdisplaywidth(ch)
+        if w + cw > width - 1 then
+            break
+        end
+        out = out .. ch
+        w = w + cw
+    end
+    return out .. "…"
+end
+
+--- Short human label for a command line (daemon fg capture is
+--- shell-quoted: 'btop', './cortex-mk3' '--name' 'x' ...). Shows the
+--- program basename plus the first positional arg, truncated.
+local function short_program(cmdline)
+    if not cmdline or cmdline == "" then
+        return ""
+    end
+    local toks = {}
+    for tok in cmdline:gmatch("[^%s]+") do
+        tok = tok:gsub("^'", ""):gsub("'$", ""):gsub('^"', ""):gsub('"$', "")
+        if tok ~= "" then
+            table.insert(toks, tok)
+        end
+    end
+    if #toks == 0 then
+        return ""
+    end
+    local prog = toks[1]:match("([^/]+)$") or toks[1]
+    if #toks > 1 and toks[2]:sub(1, 1) ~= "-" then
+        return trunc_disp(prog .. " " .. toks[2], 24)
+    end
+    return prog
+end
+
+--- What is running in this terminal right now: the daemon-captured
+--- foreground program when there is one, else the shell / command.
+local function running_label(term)
+    if term.session then
+        local live = live_cache[term.session]
+        if live and live.fg and live.fg ~= "" then
+            return short_program(live.fg)
+        end
+        if live and not live.alive then
+            return "exited"
+        end
+    end
+    if is_shell_cmd(term.cmd) then
+        return term.cmd:match("([^/]+)$") or "shell"
+    end
+    return short_program(term.cmd)
+end
+
+local function cwd_label(term)
+    local cwd = term.cwd or vim.fn.getcwd()
+    local name = vim.fn.fnamemodify(cwd, ":t")
+    return name == "" and cwd or name
+end
+
 local function render_bar(term, active_id)
     local ids = {}
     for id, t in pairs(terminals) do
@@ -296,10 +362,28 @@ local function render_bar(term, active_id)
     if bar == "" then
         bar = term._bar_title or config.title
     end
-    return string.format("%%#%s#  %s  %%*", config.bar_hl, bar)
+
+    -- Right segment: key · running program · project dir.
+    local shown = active_id and terminals[active_id] or term
+    local right = ""
+    if shown and shown.key then
+        right = string.format("%s · %s · %s", shown.key, running_label(shown), cwd_label(shown))
+        local winw = vim.o.columns
+        if shown.win and vim.api.nvim_win_is_valid(shown.win) then
+            winw = vim.api.nvim_win_get_width(shown.win)
+        end
+        local dots_w = 2 + #ids * 2
+        right = trunc_disp(right, math.max(12, winw - dots_w - 6))
+    end
+
+    local left = string.format("%%#%s#  %s ", config.bar_hl, bar)
+    if right ~= "" then
+        return left .. "%= %#TerminalBarInfo# " .. right .. " %*"
+    end
+    return left .. " %*"
 end
 
-local function refresh_bars()
+local function refresh_bars_inner()
     for _, t in pairs(terminals) do
         if win_valid(t.win) then
             vim.wo[t.win].winbar = render_bar(t)
@@ -312,6 +396,32 @@ local function refresh_bars()
             vim.wo[view.win].winbar = render_bar(scope, view.active_id)
         end
     end
+end
+
+--- Fetch daemon liveness/foreground info async, then repaint bars.
+local function fetch_live(cb)
+    if live_fetching then
+        if cb then
+            cb()
+        end
+        return
+    end
+    live_fetching = true
+    D.live_sessions_async(function(map)
+        live_fetching = false
+        live_cache = map or {}
+        if cb then
+            cb()
+        end
+    end)
+end
+
+local refresh_bars
+refresh_bars = function()
+    refresh_bars_inner()
+    fetch_live(function()
+        refresh_bars_inner()
+    end)
 end
 
 -- ----------------------------------------------------------------------------
@@ -1613,6 +1723,7 @@ function M.setup(opts)
         vim.api.nvim_set_hl(0, config.bar_hl, { fg = "#282828", bg = "#83a598", bold = true })
         vim.api.nvim_set_hl(0, "TerminalBarActive", { fg = "#fbf1c7", bg = "#83a598", bold = true })
         vim.api.nvim_set_hl(0, "TerminalBarInactive", { fg = "#3c3836", bg = "#83a598" })
+        vim.api.nvim_set_hl(0, "TerminalBarInfo", { link = "Comment" })
     end
     setup_bar_hl()
     vim.api.nvim_create_autocmd("ColorScheme", {
@@ -1650,6 +1761,41 @@ function M.setup(opts)
     -- termd owns the processes; the UI journal is saved on exit. No periodic
     -- buffer snapshots, no foreground probing from the editor.
     D.start()
+    live_cache = D.live_sessions()
+
+    -- Keep the winbar's running-program info fresh while floats are open
+    -- (foreground changes inside shells are invisible to the editor).
+    if bar_timer then
+        bar_timer:stop()
+        bar_timer:close()
+    end
+    bar_timer = (vim.uv or vim.loop).new_timer()
+    bar_timer:start(
+        2000,
+        2000,
+        vim.schedule_wrap(function()
+            local any = false
+            for _, t in pairs(terminals) do
+                if win_valid(t.win) then
+                    any = true
+                    break
+                end
+            end
+            if not any then
+                for _, view in pairs(ws_views) do
+                    if win_valid(view.win) then
+                        any = true
+                        break
+                    end
+                end
+            end
+            if any then
+                fetch_live(function()
+                    refresh_bars_inner()
+                end)
+            end
+        end)
+    )
 
     vim.api.nvim_create_user_command("TerminalHistory", function()
         M.open_history()
@@ -1660,7 +1806,7 @@ function M.setup(opts)
             "cwd=" .. vim.fn.getcwd(),
             "project=" .. W.project(),
             "restored_cwd=" .. tostring(M._restored_cwd),
-            "persist_timer=" .. tostring(persist_timer ~= nil),
+            "bar_timer=" .. tostring(bar_timer ~= nil) .. " live_sessions=" .. tostring(vim.tbl_count(live_cache)),
         }
         for _, t in ipairs(M.list_terminals()) do
             local term = terminals[t.id]
