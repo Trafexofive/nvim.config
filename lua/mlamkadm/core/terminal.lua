@@ -48,6 +48,8 @@ local config = {
     winblend = 0,
     zindex = 50,
     scrollback = 100000,
+    shell = "/bin/zsh",
+    restore = true,
 }
 
 do
@@ -717,8 +719,24 @@ function M.apply_settings(new_cfg)
     if not new_cfg then
         return
     end
+    local old_close = config.close_key
     for k, v in pairs(new_cfg) do
         config[k] = v
+    end
+    if config.shell then
+        vim.o.shell = config.shell
+    end
+    if old_close ~= config.close_key then
+        pcall(vim.api.nvim_del_keymap, "n", old_close)
+        vim.keymap.set("n", config.close_key, M.toggle_last_active, { desc = "Terminal: Toggle last-active" })
+        for _, term in pairs(terminals) do
+            if buf_valid(term.buf) then
+                pcall(vim.api.nvim_buf_del_keymap, term.buf, "t", old_close)
+                vim.keymap.set("t", config.close_key, function()
+                    M.toggle(term.id)
+                end, { noremap = true, silent = true, buffer = term.buf, desc = "Hide terminal" })
+            end
+        end
     end
     for _, term in pairs(terminals) do
         if win_valid(term.win) then
@@ -1491,6 +1509,10 @@ function M.restore_session()
     if M._restored_cwd == cwd then
         return
     end
+    if config.restore == false then
+        M._restored_cwd = cwd
+        return
+    end
 
     W.set_project(cwd)
     if not W.has_journal() then
@@ -1680,7 +1702,7 @@ end
 -- ----------------------------------------------------------------------------
 -- Keymaps
 -- ----------------------------------------------------------------------------
-vim.keymap.set("n", "<C-t>", M.toggle_last_active, { desc = "Terminal: Toggle last-active" })
+vim.keymap.set("n", config.close_key, M.toggle_last_active, { desc = "Terminal: Toggle last-active" })
 -- Direction per operator muscle memory: C-j goes to the PREVIOUS terminal,
 -- C-k to the NEXT (dots move right on C-k). Cycling stays in normal mode.
 vim.keymap.set("n", "<C-j>", M.cycle_prev, { desc = "Terminal: Prev (stay normal)" })

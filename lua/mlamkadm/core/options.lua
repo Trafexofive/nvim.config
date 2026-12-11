@@ -66,6 +66,11 @@ vim.opt.spell = false -- Enable per buffer in filetype autocommand
 
 -- Intelligent Auto-save: Saves valid, writeable buffers when focus is lost or mode changes
 local function smart_autosave()
+    -- Respect the settings TUI toggle (editor.autosave).
+    local ok_s, S = pcall(require, "mlamkadm.core.settings")
+    if ok_s and S.get("editor.autosave") == false then
+        return
+    end
     local bufs = vim.api.nvim_list_bufs()
     local now = os.time()
     for _, buf in ipairs(bufs) do

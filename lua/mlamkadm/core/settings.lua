@@ -28,6 +28,9 @@ M.defaults = {
         position = "center", -- floating only: center | left | right
         winblend = 0,
         scrollback = 100000, -- applies to newly spawned terminals
+        shell = "/bin/zsh", -- applies to newly spawned terminals
+        close_key = "<C-t>", -- toggle/hide key (rebinds live)
+        restore = true, -- restore sessions on editor start
     },
     editor = {
         number = true,
@@ -44,14 +47,37 @@ M.defaults = {
         updatetime = 250,
         timeoutlen = 300,
         inccommand = "split", -- split | nosplit
+        tabstop = 4,
+        shiftwidth = 4, -- 0 = follow tabstop
+        expandtab = true,
+        autoindent = true,
+        ignorecase = true,
+        smartcase = true,
+        incsearch = true,
+        splitbelow = true,
+        splitright = true,
+        undofile = true,
+        cursorcolumn = false,
+        foldenable = true,
+        foldmethod = "manual", -- manual | indent | marker
+        mouse = "nvi", -- nvi | a | n | v | i | c | (empty = off)
+        autosave = true, -- smart autosave on focus loss (options.lua)
     },
     appearance = {
         pumblend = 10,
         winblend = 10,
+        background = "dark", -- dark | light
+        winborder = "", -- global float border; "" = nvim default
+        laststatus = 3,
+        termguicolors = true,
     },
     lsp = {
         idle_min = 20,
         check_sec = 30,
+        diag_virtual_text = false,
+        diag_signs = true,
+        diag_underline = true,
+        diag_update_in_insert = false,
     },
 }
 
@@ -152,6 +178,27 @@ function M.apply_editor()
     vim.opt.inccommand = e.inccommand
     vim.o.pumblend = M.data.appearance.pumblend
     vim.o.winblend = M.data.appearance.winblend
+
+    local a = M.data.appearance
+    vim.o.background = a.background
+    vim.o.winborder = a.winborder
+    vim.o.laststatus = a.laststatus
+    vim.o.termguicolors = a.termguicolors
+
+    vim.opt.tabstop = e.tabstop
+    vim.opt.shiftwidth = e.shiftwidth
+    vim.opt.expandtab = e.expandtab
+    vim.opt.autoindent = e.autoindent
+    vim.opt.ignorecase = e.ignorecase
+    vim.opt.smartcase = e.smartcase
+    vim.opt.incsearch = e.incsearch
+    vim.opt.splitbelow = e.splitbelow
+    vim.opt.splitright = e.splitright
+    vim.opt.undofile = e.undofile
+    vim.opt.cursorcolumn = e.cursorcolumn
+    vim.opt.foldenable = e.foldenable
+    vim.opt.foldmethod = e.foldmethod
+    vim.o.mouse = e.mouse
 end
 
 function M.apply_terminal()
@@ -167,6 +214,13 @@ function M.apply_lsp()
         -- setup() is idempotent (clears its augroup + timer first).
         idle.setup({ idle_min = M.data.lsp.idle_min, check_sec = M.data.lsp.check_sec })
     end
+    local d = M.data.lsp
+    pcall(vim.diagnostic.config, {
+        virtual_text = d.diag_virtual_text,
+        signs = d.diag_signs,
+        underline = d.diag_underline,
+        update_in_insert = d.diag_update_in_insert,
+    })
 end
 
 function M.apply_all()
@@ -259,6 +313,26 @@ local function schema()
                     step = 10000,
                     hint = "new terminals",
                 },
+                {
+                    key = "shell",
+                    label = "Shell",
+                    type = "enum",
+                    values = { "/bin/zsh", "/bin/bash", "/usr/bin/fish" },
+                    hint = "new terminals",
+                },
+                {
+                    key = "close_key",
+                    label = "Toggle key",
+                    type = "enum",
+                    values = { "<C-t>", "<C-g>", "<F12>" },
+                    hint = "rebinds live",
+                },
+                {
+                    key = "restore",
+                    label = "Restore on start",
+                    type = "bool",
+                    hint = "sessions restored on editor launch",
+                },
             },
         },
         {
@@ -292,6 +366,37 @@ local function schema()
                 { key = "updatetime", label = "Update time (ms)", type = "number", min = 50, max = 2000, step = 50 },
                 { key = "timeoutlen", label = "Key timeout (ms)", type = "number", min = 50, max = 2000, step = 50 },
                 { key = "inccommand", label = "Live substitution", type = "enum", values = { "split", "nosplit" } },
+                { key = "tabstop", label = "Tab width", type = "number", min = 1, max = 8, step = 1 },
+                {
+                    key = "shiftwidth",
+                    label = "Indent width",
+                    type = "number",
+                    min = 0,
+                    max = 8,
+                    step = 1,
+                    hint = "0 = tab width",
+                },
+                { key = "expandtab", label = "Spaces for tabs", type = "bool" },
+                { key = "autoindent", label = "Auto-indent", type = "bool" },
+                { key = "ignorecase", label = "Case-insensitive search", type = "bool" },
+                { key = "smartcase", label = "Case-sensitive subs", type = "bool" },
+                { key = "incsearch", label = "Incremental search", type = "bool" },
+                { key = "splitbelow", label = "Split below", type = "bool" },
+                { key = "splitright", label = "Split right", type = "bool" },
+                { key = "undofile", label = "Persistent undo", type = "bool" },
+                { key = "cursorcolumn", label = "Cursor column", type = "bool" },
+                { key = "foldenable", label = "Folding enabled", type = "bool" },
+                { key = "foldmethod", label = "Fold method", type = "enum", values = { "manual", "indent", "marker" } },
+                {
+                    key = "mouse",
+                    label = "Mouse mode",
+                    type = "enum",
+                    values = { "nvi", "a", "n", "v", "i", "c", "" },
+                    fmt = function(v)
+                        return v == "" and "(off)" or v
+                    end,
+                },
+                { key = "autosave", label = "Smart autosave", type = "bool", hint = "on focus loss / mode change" },
             },
         },
         {
@@ -301,6 +406,26 @@ local function schema()
                 { key = "__theme", label = "Theme", type = "theme", theme = true },
                 { key = "pumblend", label = "Popup transparency", type = "number", min = 0, max = 100, step = 5 },
                 { key = "winblend", label = "Window transparency", type = "number", min = 0, max = 100, step = 5 },
+                { key = "background", label = "Background", type = "enum", values = { "dark", "light" } },
+                {
+                    key = "winborder",
+                    label = "Float border (global)",
+                    type = "enum",
+                    values = { "", "none", "single", "rounded", "double", "solid", "shadow" },
+                    fmt = function(v)
+                        return v == "" and "(nvim default)" or v
+                    end,
+                },
+                {
+                    key = "laststatus",
+                    label = "Statusline",
+                    type = "enum",
+                    values = { 3, 2, 0 },
+                    fmt = function(v)
+                        return tostring(v) .. " (global/shared/off)"
+                    end,
+                },
+                { key = "termguicolors", label = "True colors", type = "bool" },
             },
         },
         {
@@ -317,6 +442,10 @@ local function schema()
                     hint = "heavy servers: clangd/pyright/jdtls/rust",
                 },
                 { key = "check_sec", label = "Idle check (sec)", type = "number", min = 5, max = 600, step = 5 },
+                { key = "diag_virtual_text", label = "Diag: virtual text", type = "bool" },
+                { key = "diag_signs", label = "Diag: signs", type = "bool" },
+                { key = "diag_underline", label = "Diag: underline", type = "bool" },
+                { key = "diag_update_in_insert", label = "Diag: live in insert", type = "bool" },
             },
         },
     }
@@ -411,6 +540,40 @@ local function truncate_to(str, width)
     return out .. "…"
 end
 
+-- Themed highlight groups: links follow the active colorscheme, so the
+-- page re-skins itself on every theme switch. Selected row gets the
+-- CursorLine background + bold (a plain link would lose the bold).
+local function define_hl()
+    local links = {
+        SettingsTitle = "Title",
+        SettingsPath = "Comment",
+        SettingsBorder = "FloatBorder",
+        SettingsCatSel = "PmenuSel",
+        SettingsValBool = "String",
+        SettingsValEnum = "Function",
+        SettingsValNum = "Constant",
+        SettingsValPct = "Number",
+        SettingsValOff = "Comment",
+        SettingsModified = "WarningMsg",
+    }
+    for name, target in pairs(links) do
+        pcall(vim.api.nvim_set_hl, 0, name, { link = target })
+    end
+    local cur = vim.api.nvim_get_hl(0, { name = "CursorLine", link = false })
+    pcall(vim.api.nvim_set_hl, 0, "SettingsItemSel", { bg = cur.bg, fg = cur.fg, bold = true })
+end
+
+local function value_group(item, val)
+    if item.type == "bool" then
+        return val == "on" and "SettingsValBool" or "SettingsValOff"
+    elseif item.type == "percent" then
+        return "SettingsValPct"
+    elseif item.type == "number" then
+        return "SettingsValNum"
+    end
+    return "SettingsValEnum"
+end
+
 local function render(st)
     local cats = st.cats
     local cat = cats[st.cat_idx]
@@ -455,8 +618,8 @@ local function render(st)
     end
     local head = pad_to(title_txt, inner_w - dw(path_txt) - 1) .. " " .. path_txt
     local hrow = add_line(head)
-    hl[#hl + 1] = { hrow, 0, dw(title_txt), "Title" }
-    hl[#hl + 1] = { hrow, dw(head) - dw(path_txt), dw(head), "Comment" }
+    hl[#hl + 1] = { hrow, 0, dw(title_txt), "SettingsTitle" }
+    hl[#hl + 1] = { hrow, dw(head) - dw(path_txt), dw(head), "SettingsPath" }
     add_line("")
 
     local item_first_row
@@ -470,7 +633,7 @@ local function render(st)
                 local mark = (st.focus == "cat" and i == st.cat_idx) and "▸ " or "  "
                 left = mark .. cats[i].cat
                 if st.focus == "cat" and i == st.cat_idx then
-                    hl[#hl + 1] = { #lines + 1, 1, 1 + dw(mark) + dw(cats[i].cat), "PmenuSel" }
+                    hl[#hl + 1] = { #lines + 1, 1, 1 + dw(mark) + dw(cats[i].cat), "SettingsCatSel" }
                 end
             end
             local item_str = ""
@@ -484,7 +647,13 @@ local function render(st)
                 item_str = string.format("%s%s %s%s", mark, pad_to(item.label, label_w), pad_to(val, val_w), dot)
                 item_str = truncate_to(item_str, pane_w)
                 if idx == st.item_idx and st.focus == "items" then
-                    hl[#hl + 1] = { #lines + 1, 1 + rail_w + 3, 1 + rail_w + 3 + dw(item_str), "CursorLine" }
+                    hl[#hl + 1] = { #lines + 1, 1 + rail_w + 3, 1 + rail_w + 3 + dw(item_str), "SettingsItemSel" }
+                end
+                local vg = value_group(item, val)
+                local vstart = 1 + rail_w + 3 + 2 + label_w + 1
+                hl[#hl + 1] = { #lines + 1, vstart, vstart + dw(val), vg }
+                if dot ~= "" then
+                    hl[#hl + 1] = { #lines + 1, vstart + val_w, vstart + val_w + 2, "SettingsModified" }
                 end
             end
             add_line(string.format(" %s │ %s", pad_to(left, rail_w), item_str))
@@ -509,7 +678,7 @@ local function render(st)
         local tabrow = add_line(" " .. pad_to(table.concat(tabs, " "), inner_w - 1))
         for _, sp in ipairs(tab_spans) do
             if sp[3] then
-                hl[#hl + 1] = { tabrow, sp[1], sp[2], "PmenuSel" }
+                hl[#hl + 1] = { tabrow, sp[1], sp[2], "SettingsCatSel" }
             end
         end
         add_line("")
@@ -525,7 +694,13 @@ local function render(st)
             s = truncate_to(s, pane_w)
             local row = add_line(" " .. s)
             if idx == st.item_idx and st.focus == "items" then
-                hl[#hl + 1] = { row, 1, 1 + dw(s), "CursorLine" }
+                hl[#hl + 1] = { row, 1, 1 + dw(s), "SettingsItemSel" }
+            end
+            local vg = value_group(item, val)
+            local vstart = 1 + 2 + label_w + 1
+            hl[#hl + 1] = { row, vstart, vstart + dw(val), vg }
+            if dot ~= "" then
+                hl[#hl + 1] = { row, vstart + val_w, vstart + val_w + 2, "SettingsModified" }
             end
         end
         if st.scroll > 1 and lines[item_first_row] then
@@ -901,6 +1076,12 @@ function M.setup()
     end
     M._loaded = true
     load()
+    define_hl()
+    vim.api.nvim_create_autocmd("ColorScheme", {
+        group = vim.api.nvim_create_augroup("SettingsHighlights", { clear = true }),
+        callback = define_hl,
+        desc = "settings: re-link TUI highlights after colorscheme change",
+    })
     M.apply_editor()
     vim.api.nvim_create_user_command("Settings", function()
         M.open()
