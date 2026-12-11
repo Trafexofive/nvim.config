@@ -338,6 +338,12 @@ local function running_label(term)
 end
 
 -- Git branch per cwd, refreshed async by the poller (never fork in render).
+local function cwd_label(term)
+    local cwd = term.cwd or vim.fn.getcwd()
+    local name = vim.fn.fnamemodify(cwd, ":t")
+    return name == "" and cwd or name
+end
+
 local branch_cache = {} -- cwd -> { text, at }
 local function branch_label(term)
     local cwd = term.cwd or vim.fn.getcwd()
@@ -369,14 +375,17 @@ local function render_bar(term, active_id)
         bar = term._bar_title or config.title
     end
 
-    -- Right segment: key · running program · git branch · size.
+    -- Right segment: key · running · cwd · branch · workspace · size.
     local shown = active_id and terminals[active_id] or term
     local right = ""
     if shown and shown.key then
-        local parts = { shown.key, running_label(shown) }
+        local parts = { shown.key, running_label(shown), cwd_label(shown) }
         local br = branch_label(shown)
         if br ~= "" then
             table.insert(parts, br)
+        end
+        if shown.ws and shown.ws ~= "" then
+            table.insert(parts, shown.ws)
         end
         local live = shown.session and live_cache[shown.session]
         if live and live.size and live.size ~= "" then
@@ -391,14 +400,12 @@ local function render_bar(term, active_id)
         right = trunc_disp(right, math.max(12, winw - dots_w - 6))
     end
 
-    -- No bar background: dots carry their own highlight; the %= fill
-    -- must be plain (reset to NormalFloat) or the TerminalBar bg would
-    -- stretch across the whole winbar width.
-    local left = "  " .. bar .. "%#NormalFloat#"
+    -- Single bar background across the whole winbar (dots left,
+    -- info right), as originally designed.
     if right ~= "" then
-        return left .. "%= %#TerminalBarInfo# " .. right .. " %*"
+        return string.format("%%#%s#  %s %%= %s %%*", config.bar_hl, bar, right)
     end
-    return left .. " %*"
+    return string.format("%%#%s#  %s %%*", config.bar_hl, bar)
 end
 
 local function refresh_bars_inner()
