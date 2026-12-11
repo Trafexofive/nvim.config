@@ -11,6 +11,7 @@ require("mlamkadm.core.visual").setup()
 require("mlamkadm.core.theme").setup()
 require("mlamkadm.core.session_manager")
 require("mlamkadm.core.ui").setup()
+require("mlamkadm.core.dashboard").setup()
 
 -- Setup Pi Agent bridge (commands, keymaps)
 require("mlamkadm.core.pi").setup()

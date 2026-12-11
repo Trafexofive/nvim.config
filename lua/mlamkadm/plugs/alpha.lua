@@ -1,6 +1,7 @@
 -- alpha-nvim - Better dashboard
 -- Zen: Minimal, just the essentials, gruvbox-themed
 return {
+    enabled = false, -- disconnected: replaced by core.dashboard (config kept intact for revert)
     "goolord/alpha-nvim",
     version = "*",
     event = "VeryLazy",
