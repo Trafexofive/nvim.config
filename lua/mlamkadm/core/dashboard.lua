@@ -522,6 +522,17 @@ end
 
 local TABS = { "Start", "Sessions", "Terminals" }
 
+local TABS = { "Start", "Sessions", "Terminals" }
+
+-- Full redo composition, built from live captures of the references:
+--  * inkcell-settings: accent title + right status, dim notice line,
+--    GameTabs with block underline, rail-selected rows, inspector
+--    (label / keypath / preview / desc / pinned status), accent footer.
+--  * cortex-mk3 hub: topbar mode right, chips row, metric cards
+--    (accent title over dim sub), status line, centered nav pill.
+--  * cortex agent shell: accent-barred status stack bottom-left.
+-- Layout is budgeted: every block is sized against the window and
+-- the total is clamped to win_h at construction (footer always fits).
 local function render()
     if not st or not vim.api.nvim_buf_is_valid(st.buf) then
         return
@@ -535,6 +546,8 @@ local function render()
     local insp_w = wide and (content_w - menu_w - 3) or 0
     st.tab = st.tab or 1
     st.menu_scroll = st.menu_scroll or 1
+    local nterm = #st.snap.terminals
+    local clock = os.date("%H:%M")
 
     local lines = {}
     local hl = {}
@@ -547,30 +560,44 @@ local function render()
     end
     local mp = string.rep(" ", margin)
 
-    -- Header strip (full-width bg): accent + title left, clock right.
-    local clock = os.date("%H:%M")
-    local proj = trunc_to(vim.fn.fnamemodify(vim.fn.getcwd(), ":~"), 40)
-    local title_txt = "NEOVIM"
+    -- Topbar (cortex): accent title left, mode string right.
+    local title_txt = "NEOVIM · Home"
+    local mode_txt = "mlamkadm-dashboard · nvim " .. vim.version().major .. "." .. vim.version().minor
+    if cols < 90 then
+        mode_txt = "mlamkadm-dashboard"
+    end
     local h1text = mp .. "▌ " .. title_txt
-    local h1 =
-        add(pad_to(h1text .. string.rep(" ", math.max(0, cols - dw(h1text) - dw(clock) - margin)) .. clock, cols))
-    span(h1, 0, cols, "DashStripBg")
+    local gap_w = math.max(1, cols - dw(h1text) - dw(mode_txt) - margin)
+    local h1 = add(h1text .. string.rep(" ", gap_w) .. mode_txt)
     span(h1, margin, margin + 1, "DashAccent")
     span(h1, margin + 2, margin + 2 + dw(title_txt), "DashTitle")
-    span(h1, cols - dw(clock), cols, "DashDim")
-    local subtitle = "bespoke config · " .. proj
-    if st.snap.branch ~= "" then
-        subtitle = subtitle .. " · " .. st.snap.branch
-    end
-    local h2 = add(mp .. "  " .. subtitle)
-    span(h2, 0, dw(lines[h2]), "DashDim")
-    local nterm = #st.snap.terminals
-    local crow = add(mp .. "  ● live   " .. nterm .. " terminals via termd")
-    span(crow, margin + 2, margin + 3, "DashOk")
-    span(crow, 0, dw(lines[crow]), "DashDim")
-    span(crow, margin + 2, margin + 3, "DashOk")
+    span(h1, dw(lines[h1]) - dw(mode_txt), dw(lines[h1]), "DashDim")
 
-    -- GameTabs row with block underline (hidden on tiny screens).
+    -- Notice line (settings page dim subtitle).
+    local proj = trunc_to(vim.fn.fnamemodify(vim.fn.getcwd(), ":~"), 44)
+    local notice = "bespoke config · " .. proj
+    if st.snap.branch ~= "" then
+        notice = notice .. " · " .. st.snap.branch
+    end
+    local h2 = add(mp .. "  " .. notice)
+    span(h2, 0, dw(lines[h2]), "DashDim")
+
+    -- Chips row (cortex: "session none · registry 97 · ○ idle").
+    local chip = mp
+        .. "  session "
+        .. trunc_to(vim.fn.fnamemodify(vim.fn.getcwd(), ":t"), 18)
+        .. "   terminals "
+        .. nterm
+        .. "   ● live"
+    local crow = add(chip)
+    span(crow, 0, dw(lines[crow]), "DashDim")
+    local dotpos = lines[crow]:find("●", 1, true)
+    if dotpos then
+        span(crow, dw(lines[crow]:sub(1, dotpos - 1)), dw(lines[crow]:sub(1, dotpos - 1)) + 1, "DashOk")
+    end
+    add("")
+
+    -- GameTabs row + block underline (hidden on tiny screens).
     st._tab_spans = nil
     st._tab_row = nil
     if cols >= 50 then
@@ -596,11 +623,10 @@ local function render()
                     .. lines[urow]:sub(sp.c0 + 1 + (sp.c1 - sp.c0))
             end
         end
+        add("")
     end
-    add("")
 
-    -- Animated ASCII art: rows selected evenly across the FULL
-    -- 30-row frame (never a cropped slice), height adapts to window.
+    -- Hero art: source-truecolor merged rows, ink-centred.
     local art_h = 13
     if win_h < 30 then
         art_h = 0
@@ -636,15 +662,15 @@ local function render()
         add("")
     end
 
-    -- Metric cards row (hidden when narrow/short).
+    -- Metric cards (cortex OPEN/NEW/SESS/REG): accent title, dim sub.
     st._card_spans = nil
     st._card_first = nil
-    if cols >= 70 and win_h >= 32 then
+    if cols >= 70 and win_h >= 34 then
         local cards = {
-            { title = "FIND", sub = "find_files", item = 1 },
-            { title = "RECENT", sub = "oldfiles", item = 2 },
-            { title = "TERMINALS", sub = nterm .. " running", tab = 3 },
-            { title = "SETTINGS", sub = "preferences", item = 11 },
+            { title = "FIND", sub = "find_files" },
+            { title = "RECENT", sub = "oldfiles" },
+            { title = "TERMINALS", sub = nterm .. " running" },
+            { title = "SETTINGS", sub = "preferences" },
         }
         local gap = 3
         local card_w = math.max(14, math.floor((content_w - gap * (#cards - 1)) / #cards))
@@ -671,16 +697,16 @@ local function render()
         add(row1)
         add(row2)
         add("")
-        add("")
     end
 
-    -- Inspector content per tab.
+    -- Inspector content per tab (settings-page sections).
     local insp = {}
     local function iadd(s)
         insp[#insp + 1] = s
     end
     if st.tab == 2 then
         iadd("SESSIONS")
+        iadd("auto-session · stdpath data")
         if #st.snap.sessions == 0 then
             iadd("  (none saved)")
         else
@@ -692,6 +718,7 @@ local function render()
         iadd("open via <leader>sl")
     elseif st.tab == 3 then
         iadd("TERMINALS")
+        iadd("termd · this project")
         if #st.snap.terminals == 0 then
             iadd("  (none this project)")
         else
@@ -704,6 +731,7 @@ local function render()
         iadd("click a row to jump")
     else
         iadd("SESSION")
+        iadd("cwd · branch · dirty")
         iadd("cwd       " .. trunc_to(st.snap.cwd, insp_w ~= 0 and (insp_w - 10) or 40))
         iadd("branch    " .. (st.snap.branch ~= "" and st.snap.branch or "—"))
         iadd(
@@ -720,19 +748,18 @@ local function render()
             end
         end
         iadd("")
-        local dirty = st.snap.dirty
         iadd("SYSTEM")
         iadd("editor  nvim " .. vim.version().major .. "." .. vim.version().minor .. "." .. vim.version().patch)
         iadd(
             "git     "
                 .. (
-                    dirty == nil and "—"
-                    or dirty < 0 and "—"
-                    or dirty == 0 and "clean"
-                    or (dirty .. " dirty files")
+                    st.snap.dirty ~= nil
+                        and st.snap.dirty >= 0
+                        and (st.snap.dirty == 0 and "clean" or (st.snap.dirty .. " dirty files"))
+                    or "—"
                 )
         )
-        iadd("termd   " .. #st.snap.terminals .. " sessions in this project")
+        iadd("termd   " .. nterm .. " sessions in this project")
         iadd("loadavg " .. (st.snap.loadavg or "—"))
         iadd("")
         iadd("RECENT")
@@ -744,11 +771,23 @@ local function render()
             end
         end
     end
+    -- Pinned inspector status (settings page pins default/status low).
+    local pin = { "termd   " .. nterm .. " sessions", clock .. " · ml.amkadm" }
 
-    -- Body: panels fill exactly the remaining height; menu scrolls.
+    -- Body budget: everything above + body + 3 footer rows == win_h.
     local menu_first = #lines + 1
-    local footer_rows = 2 -- blank + footer
-    local body_h = math.max(1, win_h - #lines - footer_rows + 1)
+    local footer_rows = 3
+    local body_h = math.max(1, win_h - #lines - footer_rows)
+    -- Pin inspector status to the bottom of the body.
+    local insp_body = {}
+    local pin_at = body_h - #pin + 1
+    for i = 1, body_h do
+        if i >= pin_at then
+            insp_body[i] = pin[i - pin_at + 1]
+        else
+            insp_body[i] = insp[i] or ""
+        end
+    end
     if st.sel < st.menu_scroll then
         st.menu_scroll = st.sel
     elseif st.sel > st.menu_scroll + body_h - 1 then
@@ -778,13 +817,14 @@ local function render()
         end
         local line = mp .. pad_to(left, menu_w)
         if wide then
-            local insp_line = trunc_to(insp[bi] or "", insp_w)
+            local insp_line = trunc_to(insp_body[bi] or "", insp_w)
+            local pinned = bi >= pin_at
             if insp_line ~= "" then
                 span(
                     row,
                     margin + menu_w + 3,
                     margin + menu_w + 3 + dw(insp_line),
-                    bi == 1 and "DashTitle" or "DashDim"
+                    (bi == 1 and not pinned) and "DashTitle" or "DashDim"
                 )
             end
             line = line .. " │ " .. insp_line
@@ -793,31 +833,53 @@ local function render()
     end
     st.menu_first = menu_first
     st._menu_w = menu_w
-    st._insp_term_first = (wide and st.tab == 3) and (menu_first + 1) or nil
+    st._insp_term_first = (wide and st.tab == 3) and (menu_first + 2) or nil
 
     if not wide then
-        -- Compact session line under the menu when there's room.
-        if #lines < win_h - 4 then
-            add("")
-            local srow = add(mp .. "SESSION")
-            span(srow, 0, dw(lines[srow]), "DashTitle")
-            for i = 2, math.min(#insp, 5) do
-                if #lines >= win_h - 3 then
-                    break
-                end
-                local l = add(mp .. trunc_to(insp[i], content_w))
-                span(l, 0, dw(lines[l]), "DashDim")
-            end
-        end
+        -- No room for the side panel: session summary rides the notice
+        -- line only (already in header); body stays menu-only.
     end
 
-    -- Footer strip (full-width bg): hints left, counters right.
-    local hints = "j/k navigate · Enter run · Tab tabs · wheel/click · q quit"
-    local fright = nterm .. " terminals · " .. clock
-    local ftext = mp .. "  " .. trunc_to(hints, math.max(10, cols - dw(fright) - 9))
-    local frow = add(pad_to(ftext, cols - dw(fright) - margin) .. fright)
-    span(frow, 0, cols, "DashStripBg")
-    span(frow, 0, dw(lines[frow]), "DashDim")
+    -- Footer: cortex status line, settings hints, centered nav pill.
+    local status_txt = mp .. "  " .. trunc_to(proj, math.max(10, cols - 30)) .. " · " .. nterm .. " terminals"
+    local srow = add(status_txt)
+    span(srow, 0, dw(lines[srow]), "DashDim")
+    local hints = "j/k move · Enter run · Tab switch · wheel/click · q quit"
+    local hrow = add(mp .. "▌  " .. trunc_to(hints, math.max(10, cols - 8)))
+    span(hrow, 0, dw(lines[hrow]), "DashDim")
+    span(hrow, margin, margin + 1, "DashAccent")
+    local pill_parts = {
+        { k = "f", label = "Find" },
+        { k = "r", label = "Recent" },
+        { k = "g", label = "Grep" },
+        { k = "s", label = "Sessions" },
+        { k = "t", label = "TUI" },
+        { k = "k", label = "Keys" },
+        { k = ",", label = "Settings" },
+        { k = "q", label = "Quit" },
+    }
+    local pill_text = ""
+    for i, p in ipairs(pill_parts) do
+        if i > 1 then
+            pill_text = pill_text .. "   "
+        end
+        pill_text = pill_text .. p.k .. " " .. p.label
+    end
+    local pill_w = dw(pill_text)
+    local pill_x = math.max(0, math.floor((cols - pill_w) / 2))
+    local prow = add(string.rep(" ", pill_x) .. pill_text)
+    st._pill_row = prow
+    st._pill_spans = {}
+    local px = pill_x
+    for i, p in ipairs(pill_parts) do
+        if i > 1 then
+            px = px + 3
+        end
+        span(prow, px, px + 1, "DashAccent")
+        span(prow, px + 1, px + 1 + dw(p.k) + 1 + dw(p.label), "DashDim")
+        table.insert(st._pill_spans, { c0 = px, c1 = px + 1 + dw(p.k) + 1 + dw(p.label), key = p.k })
+        px = px + 1 + dw(p.k) + 1 + dw(p.label)
+    end
 
     vim.bo[st.buf].modifiable = true
     vim.api.nvim_buf_set_lines(st.buf, 0, -1, false, lines)
@@ -1054,6 +1116,19 @@ function M.open()
                         end
                         activate()
                     end
+                    return
+                end
+            end
+        end
+        if st._pill_row and m.row == st._pill_row and st._pill_spans then
+            for _, sp in ipairs(st._pill_spans) do
+                if m.column - 1 >= sp.c0 and m.column - 1 < sp.c1 then
+                    for i, it in ipairs(ITEMS) do
+                        if it.key == sp.key then
+                            st.sel = i
+                        end
+                    end
+                    activate()
                     return
                 end
             end
