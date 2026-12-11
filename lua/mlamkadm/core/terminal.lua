@@ -121,9 +121,34 @@ local function is_alive(term)
     return term.session_alive == true or is_attached(term)
 end
 
+-- Project scoping: the registry is global across projects, but keys
+-- ("primary", "shell-1") collide between them. Navigation/lookup must
+-- only see the current project's terms; other projects' terms stay
+-- alive in the daemon, hidden, untouched.
+local function norm_cwd(p)
+    if p == nil or p == "" then
+        return nil
+    end
+    return vim.fn.fnamemodify(p, ":p"):gsub("/+$", "")
+end
+
+local function in_current_project(term)
+    local p = norm_cwd(term.cwd)
+    if p == nil then
+        return true
+    end
+    local ok, proj = pcall(function()
+        return norm_cwd(W.project())
+    end)
+    if not ok or proj == nil then
+        return true
+    end
+    return p == proj
+end
+
 local function get_term_by_key(key)
     for _, term in pairs(terminals) do
-        if term.key == key then
+        if term.key == key and in_current_project(term) then
             return term
         end
     end
@@ -151,7 +176,7 @@ local function next_shell_key()
     local used = {}
     for _, t in pairs(terminals) do
         local n = t.key and t.key:match("^shell%-(%d+)$")
-        if n then
+        if n and in_current_project(t) then
             used[tonumber(n)] = true
         end
     end
@@ -165,7 +190,7 @@ end
 local function newest_shell_term()
     local best = nil
     for _, t in pairs(terminals) do
-        if t.key and t.key:match("^shell%-(%d+)$") and (not best or t.id > best.id) then
+        if t.key and t.key:match("^shell%-(%d+)$") and in_current_project(t) and (not best or t.id > best.id) then
             best = t
         end
     end
@@ -193,9 +218,9 @@ end
 local function alive_ids(scope)
     local ids = {}
     for id, term in pairs(terminals) do
-        local in_scope = true
+        local in_scope = in_current_project(term)
         if scope == "global" then
-            in_scope = term.ws == nil
+            in_scope = in_scope and term.ws == nil
         end
         if in_scope and is_alive(term) then
             table.insert(ids, id)
@@ -211,9 +236,9 @@ end
 local function registered_ids(scope)
     local ids = {}
     for id, term in pairs(terminals) do
-        local in_scope = true
+        local in_scope = in_current_project(term)
         if scope == "global" then
-            in_scope = term.ws == nil
+            in_scope = in_scope and term.ws == nil
         end
         if in_scope then
             table.insert(ids, id)
@@ -842,7 +867,7 @@ function M.create_term(cmd, opts)
         key = key,
         cmd = cmd or vim.o.shell,
         recipe = opts.recipe or cmd or vim.o.shell,
-        cwd = opts.cwd,
+        cwd = opts.cwd or vim.fn.getcwd(),
         ws = ws,
         opts = opts,
         buf = nil,
@@ -1070,6 +1095,9 @@ end
 --- <C-t>: strict toggle of the LAST-ACTIVE terminal.
 function M.toggle_last_active()
     ensure_restored()
+    if last_active_id and terminals[last_active_id] and not in_current_project(terminals[last_active_id]) then
+        last_active_id = nil
+    end
     local cur_win = vim.api.nvim_get_current_win()
 
     -- Workspace view: hide only when it is the focused window; otherwise
@@ -1092,7 +1120,7 @@ function M.toggle_last_active()
     local visible = visible_id()
     if visible then
         local term = terminals[visible]
-        if term and win_valid(term.win) then
+        if term and in_current_project(term) and win_valid(term.win) then
             if term.win == cur_win then
                 hide_term_window(term)
                 last_active_id = visible
@@ -1762,7 +1790,9 @@ function M.restore_session()
 
     local seen = {}
     for _, t in pairs(terminals) do
-        seen[t.key] = true
+        if in_current_project(t) then
+            seen[t.key] = true
+        end
     end
 
     local entries = W.journal_terminals()
