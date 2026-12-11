@@ -25,6 +25,7 @@ Leader key: `Space`. `Mod` below = Super (niri). Terminal cycling uses `<C-j>/<C
 | `<C-d>` | Kill current terminal (normal mode). In terminal mode C-d stays the shell EOF; C-t then C-d to delete |
 | `<C-f>` / `<C-b>` | Inside a terminal buffer (normal mode): native page scroll; j/k work too |
 | `<C-Esc>` (term mode) | Exit terminal mode — normal mode then gives you hjkl, w/b, gg/G, search (/), and visual select/yank (v/y) |
+| `<leader>st` / `:Settings` | **Settings TUI** — categories for Terminal (popup style: floating/fullscreen/bottom/right/left, size, border, transparency, scrollback), Editor, Appearance (theme), LSP idle. Changes apply + persist immediately |
 | `<leader>tz` | Open the project's PRIMARY terminal (strict toggle, never cycles) |
 | `<leader>tn` | New terminal instance |
 | `<leader>ts` | Switch terminal (telescope) |

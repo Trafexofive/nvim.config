@@ -1,5 +1,9 @@
 require("mlamkadm.core.options")
 require("mlamkadm.core.keymaps")
+-- Persisted operator settings (:Settings TUI). Loaded before terminal so
+-- popup style/geometry come from the store, then editor options apply.
+local settings = require("mlamkadm.core.settings")
+settings.setup()
 require("mlamkadm.core.terminal").setup()
 require("mlamkadm.core.title").setup()
 require("mlamkadm.core.visual").setup()
@@ -18,7 +22,10 @@ require("mlamkadm.utils.vim_motions_cmd").setup_commands()
 
 -- LSP idle policy: release resident RAM from heavy language servers (clangd,
 -- pyright, jdtls, rust-analyzer) after 20min idle; re-attach on use.
-require("mlamkadm.utils.lsp_idle").setup({ idle_min = 20, check_sec = 30 })
+require("mlamkadm.utils.lsp_idle").setup({
+    idle_min = settings.get("lsp.idle_min"),
+    check_sec = settings.get("lsp.check_sec"),
+})
 
 -- Manual control over the LSP idle policy.
 -- :LspIdleStop   -> immediately release heavy servers (e.g. before a build/leaving)

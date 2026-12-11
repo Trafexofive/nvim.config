@@ -35,10 +35,13 @@ local M = {}
 -- ----------------------------------------------------------------------------
 local config = {
     -- No border: the popup is a clean rectangle with a winbar (top status bar)
-    -- instead of a titled outline.
+    -- instead of a titled outline. Values below are defaults; persisted
+    -- operator settings (core.settings, :Settings TUI) override them.
+    style = "floating", -- floating | fullscreen | bottom | right | left
     border = "none",
     width = 0.9,
     height = 0.85,
+    position = "center", -- floating only
     title = "Terminal",
     bar_hl = "TerminalBar",
     close_key = "<C-t>",
@@ -46,6 +49,13 @@ local config = {
     zindex = 50,
     scrollback = 100000,
 }
+
+do
+    local ok, S = pcall(require, "mlamkadm.core.settings")
+    if ok and S.terminal_config then
+        config = vim.tbl_deep_extend("force", config, S.terminal_config())
+    end
+end
 
 -- ----------------------------------------------------------------------------
 -- State
@@ -320,6 +330,21 @@ local function session_name(term)
     return (raw:gsub("[^%w%-_%.]", "_"))
 end
 
+--- Initial PTY size for a new daemon session, following the popup style.
+local function effective_dims(term)
+    local wr = term.opts.width or config.width
+    local hr = term.opts.height or config.height
+    local style = config.style or "floating"
+    if style == "fullscreen" then
+        return vim.o.lines, vim.o.columns
+    elseif style == "bottom" then
+        return math.max(10, math.floor(vim.o.lines * hr)), vim.o.columns
+    elseif style == "right" or style == "left" then
+        return vim.o.lines, math.max(20, math.floor(vim.o.columns * wr))
+    end
+    return math.max(10, math.floor(vim.o.lines * hr)), math.max(20, math.floor(vim.o.columns * wr))
+end
+
 --- Ensure termd owns a live session for this instance. The daemon owns the
 --- process; this buffer is only a raw relay client. live_map (optional) is
 --- a D.live_sessions() snapshot shared by the caller (restore passes one
@@ -338,8 +363,7 @@ local function ensure_daemon_session(term, live_map)
     term.restore_cmd = nil
     -- Size the PTY like the float it will be shown in (the attach client
     -- re-sizes on attach, but a TUI started at lines-4 misrenders first).
-    local rows = math.max(10, math.floor(vim.o.lines * (term.opts.height or config.height)))
-    local cols = math.max(20, math.floor(vim.o.columns * (term.opts.width or config.width)))
+    local rows, cols = effective_dims(term)
     local out = D.create(name, term.cwd or vim.fn.getcwd(), cmd, rows, cols)
     if out:find("OK", 1, true) then
         term.session_alive = true
@@ -482,14 +506,61 @@ end
 local function create_geometry(width_ratio, height_ratio, position)
     local screen_width = vim.o.columns
     local screen_height = vim.o.lines
+    local style = config.style or "floating"
+    local has_border = config.border and config.border ~= "none"
+    local b = has_border and 2 or 0
+
+    if style == "fullscreen" then
+        return {
+            relative = "editor",
+            width = screen_width,
+            height = screen_height,
+            row = 0,
+            col = 0,
+            border = "none",
+            style = "minimal",
+            zindex = config.zindex,
+        }
+    end
+
+    if style == "bottom" then
+        local outer_h = math.max(1, math.floor(screen_height * (height_ratio or config.height)))
+        return {
+            relative = "editor",
+            width = screen_width - b,
+            height = outer_h - b,
+            row = screen_height - outer_h + (b / 2),
+            col = b / 2,
+            border = config.border,
+            style = "minimal",
+            zindex = config.zindex,
+        }
+    end
+
+    if style == "right" or style == "left" then
+        local outer_w = math.max(1, math.floor(screen_width * (width_ratio or config.width)))
+        return {
+            relative = "editor",
+            width = outer_w - b,
+            height = screen_height - b,
+            row = b / 2,
+            col = style == "right" and (screen_width - outer_w + b / 2) or (b / 2),
+            border = config.border,
+            style = "minimal",
+            zindex = config.zindex,
+        }
+    end
+
+    -- floating (default)
     local width = math.floor(screen_width * (width_ratio or config.width))
     local height = math.floor(screen_height * (height_ratio or config.height))
     local row = math.floor((screen_height - height) / 2)
     local col = math.floor((screen_width - width) / 2)
 
-    if position == "right" then
+    local pos = position or config.position or "center"
+    if pos == "right" then
         col = screen_width - width - 2
-    elseif position == "left" then
+    elseif pos == "left" then
         col = 2
     end
 
@@ -638,6 +709,39 @@ function M.toggle(id_or_cmd, opts, stay_normal)
 
     last_active_id = term.id
     show_term_float(term, stay_normal)
+end
+
+--- Apply persisted settings live: update popup config and re-geometry
+--- every currently visible float (terminal floats + workspace views).
+function M.apply_settings(new_cfg)
+    if not new_cfg then
+        return
+    end
+    for k, v in pairs(new_cfg) do
+        config[k] = v
+    end
+    for _, term in pairs(terminals) do
+        if win_valid(term.win) then
+            pcall(
+                vim.api.nvim_win_set_config,
+                term.win,
+                create_geometry(term.opts.width, term.opts.height, term.opts.position)
+            )
+            pcall(vim.api.nvim_win_set_option, term.win, "winblend", config.winblend)
+        end
+    end
+    for name, view in pairs(ws_views) do
+        if win_valid(view.win) then
+            local active = view.active_id and terminals[view.active_id]
+            local geo = create_geometry(
+                active and active.opts.width,
+                active and active.opts.height,
+                active and active.opts.position
+            )
+            pcall(vim.api.nvim_win_set_config, view.win, geo)
+        end
+    end
+    refresh_bars()
 end
 
 function M.toggle_popup(cmd, position, opts)
