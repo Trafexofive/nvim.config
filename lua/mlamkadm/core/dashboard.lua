@@ -253,18 +253,6 @@ local ITEMS = {
 -- ----------------------------------------------------------------------------
 -- Inspector data
 -- ----------------------------------------------------------------------------
-local function git_branch()
-    local out = vim.fn.system({ "git", "-C", vim.fn.getcwd(), "rev-parse", "--abbrev-ref", "HEAD" })
-    if vim.v.shell_error ~= 0 then
-        return ""
-    end
-    local b = vim.trim(out)
-    if b == "" or b == "HEAD" then
-        return ""
-    end
-    return b
-end
-
 local function short_fg(fg)
     if not fg or fg == "" then
         return ""
@@ -310,48 +298,33 @@ local function terminals_from(live, cwd)
     return out
 end
 
-local function snapshot()
+local function empty_snap()
     local snap = {
-        sessions = {},
-        loadavg = "—",
-        branch = git_branch(),
+        branch = "",
         cwd = vim.fn.getcwd(),
         terminals = {},
         recent = {},
-        dirty = (function()
-            local co = vim.fn.system({ "git", "-C", vim.fn.getcwd(), "status", "--porcelain" })
-            if vim.v.shell_error ~= 0 then
-                return -1
-            end
-            local n = 0
-            for _ in co:gmatch("[^\n]+") do
-                n = n + 1
-            end
-            return n
-        end)(),
+        sessions = {},
+        loadavg = "—",
+        dirty = -1,
     }
-    local ok, D = pcall(require, "mlamkadm.core.termd")
-    if ok then
-        snap.terminals = terminals_from(D.live_sessions(), snap.cwd)
+    -- Cheap local fills only (filesystem reads, no forks): the
+    -- dashboard opens and renders immediately, data streams in async.
+    local sess_dir = vim.fn.stdpath("data") .. "/sessions"
+    local files = vim.fn.glob(sess_dir .. "/*.vim", false, true)
+    table.sort(files, function(a, b)
+        return vim.fn.getftime(a) > vim.fn.getftime(b)
+    end)
+    for i, f in ipairs(files) do
+        if i > 8 then
+            break
+        end
+        snap.sessions[#snap.sessions + 1] = vim.fn.fnamemodify(f, ":t"):gsub("%.vim$", ""):gsub("%%", "/")
     end
-    do
-        local sess_dir = vim.fn.stdpath("data") .. "/sessions"
-        local files = vim.fn.glob(sess_dir .. "/*.vim", false, true)
-        table.sort(files, function(a, b)
-            return vim.fn.getftime(a) > vim.fn.getftime(b)
-        end)
-        for i, f in ipairs(files) do
-            if i > 8 then
-                break
-            end
-            local nm = vim.fn.fnamemodify(f, ":t"):gsub("%.vim$", ""):gsub("%%", "/")
-            snap.sessions[#snap.sessions + 1] = nm
-        end
-        local la = io.open("/proc/loadavg", "r")
-        if la then
-            snap.loadavg = la:read("*l"):match("^(%S+)") or "—"
-            la:close()
-        end
+    local la = io.open("/proc/loadavg", "r")
+    if la then
+        snap.loadavg = la:read("*l"):match("^(%S+)") or "—"
+        la:close()
     end
     local home = vim.fn.expand("~")
     for i, f in ipairs(vim.v.oldfiles or {}) do
@@ -363,12 +336,54 @@ local function snapshot()
     return snap
 end
 
--- ----------------------------------------------------------------------------
--- Render
--- ----------------------------------------------------------------------------
-local ART_CENTER = nil
--- Average ink centre across all frames: centering by this keeps the
--- animation's visual mass centred without per-frame jitter.
+-- Async data fill: termd list + one git status fork, both off the
+-- render path. cb fires (scheduled) once both land.
+local function refresh_async(snap, cb)
+    local done = 0
+    local fired = false
+    local function fin()
+        done = done + 1
+        if done >= 2 and not fired then
+            fired = true
+            if cb then
+                vim.schedule(cb)
+            end
+        end
+    end
+    local ok, D = pcall(require, "mlamkadm.core.termd")
+    if ok then
+        D.live_sessions_async(function(map)
+            snap.terminals = terminals_from(map, snap.cwd)
+            fin()
+        end)
+    else
+        fin()
+    end
+    local ok2 = pcall(
+        vim.system,
+        { "git", "-C", snap.cwd, "status", "--porcelain=v1", "-b" },
+        { text = true },
+        function(res)
+            local dirty = -1
+            if res and res.code == 0 and res.stdout then
+                dirty = 0
+                for line in res.stdout:gmatch("[^\n]+") do
+                    if line:sub(1, 2) == "##" then
+                        snap.branch = line:match("## ([^ .]+)") or ""
+                    else
+                        dirty = dirty + 1
+                    end
+                end
+            end
+            snap.dirty = dirty
+            fin()
+        end
+    )
+    if not ok2 then
+        fin()
+    end
+end
+
 local function art_center()
     if ART_CENTER then
         return ART_CENTER
@@ -816,7 +831,7 @@ function M.open()
         frame = 1,
         tick = 0,
         ns = vim.api.nvim_create_namespace("mlamkadm_dashboard"),
-        snap = snapshot(),
+        snap = empty_snap(),
         branch_at = vim.uv.now(),
     }
     if target_win ~= 0 then
@@ -833,6 +848,11 @@ function M.open()
     vim.wo[0].cursorline = false
 
     render()
+    refresh_async(st.snap, function()
+        if st then
+            render()
+        end
+    end)
 
     local map = function(lhs, fn)
         vim.keymap.set("n", lhs, fn, { buffer = buf, silent = true, nowait = true })
@@ -970,8 +990,12 @@ function M.open()
                             if map and st then
                                 st.snap.terminals = terminals_from(map, st.snap.cwd)
                                 if vim.uv.now() - (st.branch_at or 0) > 30000 then
-                                    st.snap.branch = git_branch()
                                     st.branch_at = vim.uv.now()
+                                    refresh_async(st.snap, function()
+                                        if st then
+                                            render()
+                                        end
+                                    end)
                                 end
                                 render()
                             end
