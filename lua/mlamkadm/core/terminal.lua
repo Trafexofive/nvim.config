@@ -402,7 +402,7 @@ local function render_bar(term, active_id)
 
     -- Bar background only behind the node/tab cluster (left); the
     -- fill and the right-hand info stay on the plain float bg.
-    local left = string.format("%%#%s#  %s %%*%%#NormalFloat#", config.bar_hl, bar)
+    local left = string.format("%%#%s#  %s  %%*%%#NormalFloat#", config.bar_hl, bar)
     if right ~= "" then
         return left .. "%= %#TerminalBarInfo# " .. right .. " %*"
     end
