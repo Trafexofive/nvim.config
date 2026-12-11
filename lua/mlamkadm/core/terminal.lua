@@ -744,6 +744,82 @@ function M.apply_settings(new_cfg)
     refresh_bars()
 end
 
+--- Strip ANSI/control sequences for the plain-text history view.
+local function strip_ansi(text)
+    text = text:gsub("\27%][^\7]*\7", "") -- OSC ... BEL
+    text = text:gsub("\27%][^\27]*\27\\", "") -- OSC ... ST
+    text = text:gsub("\27%[[0-9;?]*[A-Za-z@-~]", "") -- CSI
+    text = text:gsub("\27[@-Z\\-_]", "") -- Fe escapes / intermediates
+    text = text:gsub("[%z\1-\8\11-\31\127]", "")
+    return text
+end
+
+--- Open the full recorded output of a terminal as a searchable,
+--- yankable text buffer. Neovim terminal buffers are bounded by what
+--- the vterm retained (alt-screen TUIs replace scrollback entirely);
+--- the daemon keeps the raw log, so this is the copy-mode equivalent:
+--- search (/), visual-select and yank across the whole session.
+--- @param id_or_nil terminal id (default: visible or last-active)
+function M.open_history(id_or_nil)
+    local term = nil
+    if id_or_nil and terminals[id_or_nil] then
+        term = terminals[id_or_nil]
+    else
+        local vis = visible_id()
+        term = (vis and terminals[vis]) or (last_active_id and terminals[last_active_id]) or nil
+    end
+    if not term then
+        local ids = registered_ids(nil)
+        term = ids[1] and terminals[ids[1]] or nil
+    end
+    if not term or not term.session then
+        vim.notify("No terminal session to show history for", vim.log.levels.WARN)
+        return
+    end
+    local raw = D.history(term.session)
+    if not raw or raw == "" then
+        vim.notify("No recorded history for session " .. tostring(term.session), vim.log.levels.WARN)
+        return
+    end
+    local text = strip_ansi(raw)
+    local lines = {}
+    for line in (text .. "\n"):gmatch("(.-)\n") do
+        table.insert(lines, line)
+    end
+    while #lines > 0 and lines[#lines] == "" do
+        table.remove(lines)
+    end
+    if #lines == 0 then
+        lines = { "(history is empty after stripping terminal escapes)" }
+    end
+
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[buf].buftype = "nofile"
+    vim.bo[buf].bufhidden = "wipe"
+    vim.bo[buf].swapfile = false
+    vim.bo[buf].filetype = "log"
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    vim.bo[buf].modifiable = false
+
+    local geo = create_geometry(term.opts.width, term.opts.height, term.opts.position)
+    geo.title = " History: " .. term.key .. " "
+    geo.title_pos = "center"
+    local win = vim.api.nvim_open_win(buf, true, geo)
+    vim.api.nvim_win_set_option(win, "winblend", config.winblend)
+    vim.wo[win].wrap = false
+    vim.api.nvim_win_set_cursor(win, { #lines, 0 })
+
+    local function close()
+        if vim.api.nvim_win_is_valid(win) then
+            vim.api.nvim_win_close(win, true)
+        end
+    end
+    local map = { buffer = buf, silent = true, nowait = true }
+    vim.keymap.set("n", "q", close, map)
+    vim.keymap.set("n", "<Esc>", close, map)
+    vim.keymap.set("n", "<C-t>", close, map)
+end
+
 function M.toggle_popup(cmd, position, opts)
     opts = opts or {}
     if position then
@@ -1553,6 +1629,10 @@ function M.setup(opts)
     -- buffer snapshots, no foreground probing from the editor.
     D.start()
 
+    vim.api.nvim_create_user_command("TerminalHistory", function()
+        M.open_history()
+    end, { desc = "Open full session history as text buffer" })
+
     vim.api.nvim_create_user_command("TerminalDebug", function()
         local out = {
             "cwd=" .. vim.fn.getcwd(),
@@ -1610,6 +1690,9 @@ vim.keymap.set("n", "<C-n>", function()
 end, { desc = "Terminal: New instance" })
 vim.keymap.set("n", "<C-d>", M.kill_current, { desc = "Terminal: Kill current" })
 vim.keymap.set("n", "<leader>tz", M.open_primary, { desc = "Open primary terminal" })
+vim.keymap.set("n", "<leader>th", function()
+    M.open_history()
+end, { desc = "Terminal: Full history buffer" })
 vim.keymap.set("n", "<leader>tn", function()
     M.new_term(vim.o.shell, {})
 end, { desc = "New terminal instance" })

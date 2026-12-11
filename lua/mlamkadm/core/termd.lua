@@ -97,6 +97,16 @@ function M.snapshot()
     return run({ bin(), "snapshot" })
 end
 
+--- Raw log tail for a session (bytes), as recorded by the daemon.
+--- Empty string when the session/log is unavailable (e.g. old daemon
+--- without the HISTORY command).
+function M.history(name, bytes)
+    if not name then
+        return ""
+    end
+    return run({ bin(), "history", name, tostring(bytes or 1048576) })
+end
+
 function M.attach_cmd(name)
     return { bin(), "attach", name }
 end
