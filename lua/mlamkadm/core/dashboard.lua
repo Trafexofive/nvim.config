@@ -13,12 +13,8 @@
 local M = {}
 
 local ART = nil
-do
-    local ok, art = pcall(require, "mlamkadm.core.dashboard_art")
-    if ok then
-        ART = art
-    end
-end
+-- Art data (568K of segment tables) loads lazily on first open:
+-- parsing it at startup cost ~52ms on every launch.
 
 local st = nil
 
@@ -384,6 +380,110 @@ local function refresh_async(snap, cb)
     end
 end
 
+local ART_CENTER = nil
+local SRC_HL = {}
+-- Highlight group per source-art truecolor, created lazily. The art
+-- carries its own palette (16k distinct fg values in the source);
+-- theme-linked bands were the "following gruvbox" bug.
+local function src_hl(fghex)
+    local g = SRC_HL[fghex]
+    if g then
+        return g
+    end
+    g = "DashSrc" .. fghex
+    SRC_HL[fghex] = g
+    pcall(vim.api.nvim_set_hl, 0, g, { fg = tonumber(fghex, 16) })
+    return g
+end
+
+local ART_ROW_BOUNDS = nil
+-- First/last rows containing ink across all frames. Row selection
+-- spans this band evenly: full art, never cropped, no empty rows.
+local function art_row_bounds()
+    if ART_ROW_BOUNDS then
+        return ART_ROW_BOUNDS[1], ART_ROW_BOUNDS[2]
+    end
+    local mn, mx = nil, 0
+    if ART then
+        for _, frame in ipairs(ART.frames) do
+            for ri, segs in ipairs(frame) do
+                for _, sg in ipairs(segs) do
+                    if sg[2]:find("[^%s]") then
+                        if not mn or ri < mn then
+                            mn = ri
+                        end
+                        if ri > mx then
+                            mx = ri
+                        end
+                        break
+                    end
+                end
+            end
+        end
+    end
+    ART_ROW_BOUNDS = { mn or 1, mx > 0 and mx or 1 }
+    return ART_ROW_BOUNDS[1], ART_ROW_BOUNDS[2]
+end
+
+-- Squash the ink band into out_h rows by overlay-merging slabs of
+-- source rows (bottom-most ink wins per cell): full height kept,
+-- density kept, never a cropped slice or sparse sampling.
+local function art_display_rows(frame, out_h)
+    local rmin, rmax = art_row_bounds()
+    local band = rmax - rmin + 1
+    local rows = {}
+    for o = 0, out_h - 1 do
+        local lo = rmin + math.floor(o * band / out_h)
+        local hi = rmin + math.floor((o + 1) * band / out_h) - 1
+        local cells = {}
+        local maxc = -1
+        for ri = lo, hi do
+            local col = 0
+            for _, sg in ipairs(frame[ri] or {}) do
+                for _, ch in ipairs(vim.fn.split(sg[2], "\\ze")) do
+                    if ch ~= " " then
+                        cells[col] = { ch, sg[1] }
+                        if col > maxc then
+                            maxc = col
+                        end
+                    end
+                    col = col + 1
+                end
+            end
+        end
+        local segs = {}
+        local col = 0
+        while col <= maxc do
+            local cell = cells[col]
+            local fg = cell and cell[2] or "000000"
+            local buf = cell and cell[1] or " "
+            col = col + 1
+            while col <= maxc do
+                local c2 = cells[col]
+                local fg2 = c2 and c2[2] or "000000"
+                if fg2 ~= fg then
+                    break
+                end
+                buf = buf .. (c2 and c2[1] or " ")
+                col = col + 1
+            end
+            segs[#segs + 1] = { fg, buf }
+        end
+        rows[#rows + 1] = segs
+    end
+    return rows
+end
+
+local function art_line_text(segs)
+    local parts = {}
+    for _, sg in ipairs(segs) do
+        parts[#parts + 1] = sg[2]
+    end
+    return table.concat(parts)
+end
+
+-- Average ink centre across all frames: centering by this keeps the
+-- animation's visual mass centred without per-frame jitter.
 local function art_center()
     if ART_CENTER then
         return ART_CENTER
@@ -392,16 +492,22 @@ local function art_center()
     if ART then
         for _, frame in ipairs(ART.frames) do
             local first, last = nil, 0
-            for _, l in ipairs(frame) do
-                local f = l:find("[^%s]")
-                if f then
-                    local la = #l:gsub("%s+$", "")
-                    if not first or f - 1 < first then
-                        first = f - 1
+            for _, segs in ipairs(frame) do
+                local pos = 0
+                for _, sg in ipairs(segs) do
+                    local t = sg[2]
+                    local lead = t:find("[^%s]")
+                    if lead then
+                        local fw = dw(t:sub(1, lead - 1))
+                        if not first or pos + fw < first then
+                            first = pos + fw
+                        end
+                        local trail = dw(t:gsub("%s+$", ""))
+                        if pos + trail > last then
+                            last = pos + trail
+                        end
                     end
-                    if la > last then
-                        last = la
-                    end
+                    pos = pos + dw(t)
                 end
             end
             if first then
@@ -414,7 +520,6 @@ local function art_center()
     return ART_CENTER
 end
 
-local ART_BANDS = { "DashArt1", "DashArt2", "DashArt3", "DashArt4" }
 local TABS = { "Start", "Sessions", "Terminals" }
 
 local function render()
@@ -494,29 +599,36 @@ local function render()
     end
     add("")
 
-    -- Animated ASCII art: height adapts to the window (hidden when tiny).
-    local art_h = 10
+    -- Animated ASCII art: rows selected evenly across the FULL
+    -- 30-row frame (never a cropped slice), height adapts to window.
+    local art_h = 13
     if win_h < 30 then
         art_h = 0
     elseif win_h < 38 then
         art_h = 6
     elseif win_h < 48 then
-        art_h = 8
+        art_h = 9
     end
     st._art_h = art_h
-    st._art_off = math.floor((10 - art_h) / 2)
     if art_h > 0 and ART then
+        local frame = ART.frames[st.frame]
+        local disp_rows = art_display_rows(frame, art_h)
         st.art_top = #lines + 1
         local center = art_center()
         st.art_pad = math.max(0, math.floor(cols / 2 - center))
-        st.art_ink_w = 60
-        local frame = ART.frames[st.frame]
-        for i = st._art_off + 1, st._art_off + art_h do
-            local l = frame[i] or ""
-            if l ~= "" then
-                local row = add(string.rep(" ", st.art_pad) .. l)
+        for _, segs in ipairs(disp_rows) do
+            local text = art_line_text(segs)
+            if text ~= "" then
+                local row = add(string.rep(" ", st.art_pad) .. text)
                 span(row, math.max(0, st.art_pad - 2), st.art_pad + 62, "DashPanel")
-                span(row, st.art_pad, st.art_pad + dw(l), ART_BANDS[((i - 1) % 4) + 1])
+                local c = st.art_pad
+                for _, sg in ipairs(segs) do
+                    local w = dw(sg[2])
+                    if w > 0 then
+                        span(row, c, c + w, src_hl(sg[1]))
+                    end
+                    c = c + w
+                end
             else
                 add("")
             end
@@ -741,35 +853,41 @@ local function redraw_art()
     st.frame = (st.frame % #ART.frames) + 1
     local frame = ART.frames[st.frame]
     local top = st.art_top
-    local off = st._art_off or 0
-    local cnt = st._art_h
-    if not top or top + cnt - 1 > vim.api.nvim_buf_line_count(st.buf) then
+    local rows = art_display_rows(frame, st._art_h)
+    if not top or top + #rows - 1 > vim.api.nvim_buf_line_count(st.buf) then
         return
     end
+    local padstr = string.rep(" ", st.art_pad or 0)
     local padded = {}
-    for i = off + 1, off + cnt do
-        padded[#padded + 1] = string.rep(" ", st.art_pad or 0) .. (frame[i] or "")
+    for _, segs in ipairs(rows) do
+        padded[#padded + 1] = padstr .. art_line_text(segs)
     end
     vim.bo[st.buf].modifiable = true
     pcall(vim.api.nvim_buf_set_lines, st.buf, top - 1, top - 1 + #padded, false, padded)
     vim.bo[st.buf].modifiable = false
     -- set_lines destroys extmarks on replaced lines: re-apply backdrop
-    -- panel + per-band art colors every frame.
+    -- + per-segment source truecolors every frame.
     pcall(vim.api.nvim_buf_clear_namespace, st.buf, st.ns, top - 1, top - 1 + #padded)
     local pad = st.art_pad or 0
-    for i, l in ipairs(padded) do
-        local row0 = top + i - 2
+    for idx, segs in ipairs(rows) do
+        local row0 = top + idx - 2
+        local l = padded[idx]
         pcall(vim.api.nvim_buf_set_extmark, st.buf, st.ns, row0, math.max(0, pad - 2), {
             end_col = math.min(#l, pad + 62),
             hl_group = "DashPanel",
             priority = 5,
         })
-        if frame[off + i] ~= "" then
-            pcall(vim.api.nvim_buf_set_extmark, st.buf, st.ns, row0, pad, {
-                end_col = #l,
-                hl_group = ART_BANDS[((off + i - 1) % 4) + 1],
-                priority = 10,
-            })
+        local c = pad
+        for _, sg in ipairs(segs) do
+            local w = #sg[2]
+            if w > 0 then
+                pcall(vim.api.nvim_buf_set_extmark, st.buf, st.ns, row0, c, {
+                    end_col = c + w,
+                    hl_group = src_hl(sg[1]),
+                    priority = 10,
+                })
+            end
+            c = c + w
         end
     end
 end
@@ -1015,6 +1133,21 @@ end
 
 function M.setup()
     define_hl()
+    -- Parse the 568K art data well after startup (keeps launch at
+    -- ~190ms and keeps M.open synchronous so auto-session restore
+    -- cannot land mid-open). Dashboard renders without art until
+    -- this fires, then re-renders with it.
+    vim.defer_fn(function()
+        if not ART then
+            local ok, art = pcall(require, "mlamkadm.core.dashboard_art")
+            if ok then
+                ART = art
+            end
+        end
+        if st then
+            render()
+        end
+    end, 600)
     vim.api.nvim_create_autocmd("ColorScheme", {
         group = vim.api.nvim_create_augroup("DashboardHighlights", { clear = true }),
         callback = define_hl,
