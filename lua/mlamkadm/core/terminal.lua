@@ -852,6 +852,9 @@ function M.create_term(cmd, opts)
         session_alive = false,
     }
     terminals[id] = term
+    -- Journal immediately: the registry must survive SIGKILL/reboot,
+    -- not just clean exits (VimLeavePre never runs on power loss).
+    pcall(M.save_session)
     return term
 end
 
@@ -1244,6 +1247,7 @@ function M.kill_term(id)
     term.buf = nil
     terminals[id] = nil
     W.remove_terminal(term.key)
+    pcall(M.save_session)
     refresh_bars()
     if last_active_id == id then
         last_active_id = nil
