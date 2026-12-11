@@ -362,79 +362,232 @@ local function is_modified(item, section)
     return not vim.deep_equal(item_value(item, section), item_default(item, section))
 end
 
+local function dw(str)
+    return vim.fn.strdisplaywidth(str)
+end
+
+local function pad_to(str, width)
+    local d = dw(str)
+    if d >= width then
+        return str
+    end
+    return str .. string.rep(" ", width - d)
+end
+
+-- Byte offset of display column dcol (0-based) in line: walk chars
+-- accumulating display widths. (vim.fn.strbyteind does not exist;
+-- vim.str_byteindex converts char index, not display columns.)
+local function byte_for_display_col(line, dcol)
+    if dcol <= 0 then
+        return 0
+    end
+    local w = 0
+    local b = 0
+    for _, ch in ipairs(vim.fn.split(line, "\\ze")) do
+        local cw = dw(ch)
+        if w + cw > dcol then
+            break
+        end
+        w = w + cw
+        b = b + #ch
+    end
+    return b
+end
+
+local function truncate_to(str, width)
+    if dw(str) <= width then
+        return str
+    end
+    local out = ""
+    local w = 0
+    for _, ch in ipairs(vim.fn.split(str, "\\ze")) do
+        local cw = dw(ch)
+        if w + cw > width - 1 then
+            break
+        end
+        out = out .. ch
+        w = w + cw
+    end
+    return out .. "…"
+end
+
 local function render(st)
     local cats = st.cats
     local cat = cats[st.cat_idx]
     local items = cat.items
-    local left_w = 14
-    local label_w = 24
+    local win_w = vim.api.nvim_win_get_width(st.win)
+    local win_h = vim.api.nvim_win_get_height(st.win)
+    local inner_w = math.max(20, win_w - 2)
+    local rail_mode = inner_w >= 78
+    local rail_w = rail_mode and 16 or 0
+
+    local top_pad = rail_mode and 2 or 4
+    local page = math.max(1, win_h - 2 - top_pad - 3)
+    st.page = page
+    st.item_idx = math.max(1, math.min(st.item_idx, #items))
+    if st.item_idx < st.scroll then
+        st.scroll = st.item_idx
+    elseif st.item_idx > st.scroll + page - 1 then
+        st.scroll = st.item_idx - page + 1
+    end
+    st.scroll = math.max(1, math.min(st.scroll, math.max(1, #items - page + 1)))
+
+    local label_w = 0
+    for _, it in ipairs(items) do
+        label_w = math.max(label_w, dw(it.label))
+    end
+    local pane_w = inner_w - rail_w - (rail_mode and 3 or 0) - 2
+    label_w = math.min(label_w, math.max(12, pane_w - 24))
 
     local lines = {}
-    local hl = {} -- {row(1-based), col0, col1, group}
-    lines[#lines + 1] = string.format("  Settings  %s", STATE_FILE)
-    hl[#hl + 1] = { 1, 0, -1, "Comment" }
-    lines[#lines + 1] = ""
-
-    local rows = math.max(#cats, #items)
-    for i = 1, rows do
-        local left = ""
-        if cats[i] then
-            local mark = (st.focus == "cat" and i == st.cat_idx) and "▸ " or "  "
-            left = mark .. cats[i].cat
-        end
-        local item_str = ""
-        local item = items[i]
-        if item then
-            local mark = (st.focus == "items" and i == st.item_idx) and "▸ " or "  "
-            local dot = is_modified(item, cat.section) and " ●" or ""
-            local hint = item.hint and ("  (" .. item.hint .. ")") or ""
-            item_str = string.format(
-                "%s%-" .. label_w .. "s %s%s%s",
-                mark,
-                item.label,
-                format_value(item, cat.section),
-                dot,
-                hint
-            )
-            if st.focus == "items" and i == st.item_idx then
-                hl[#hl + 1] = { i + 2, left_w + 3, -1, "CursorLine" }
-            end
-        end
-        if st.focus == "cat" and cats[i] and i == st.cat_idx then
-            hl[#hl + 1] = { i + 2, 0, left_w, "PmenuSel" }
-        end
-        lines[#lines + 1] = string.format(" %-" .. left_w .. "s │ %s", left, item_str)
+    local hl = {}
+    local function add_line(s)
+        lines[#lines + 1] = s
+        return #lines
     end
 
-    lines[#lines + 1] = ""
-    lines[#lines + 1] = st.focus == "cat" and "  Tab/l/→ items · j/k category · q/Esc close"
-        or "  j/k move · h/l or Enter change · e type value · r reset · Tab categories · q/Esc close"
-    hl[#hl + 1] = { #lines, 0, -1, "Comment" }
+    local path_txt = STATE_FILE
+    local title_txt = "  Settings"
+    local avail = inner_w - dw(title_txt) - 3
+    if dw(path_txt) > avail then
+        local keep = math.max(4, avail - 1)
+        path_txt = "…" .. path_txt:sub(-keep)
+    end
+    local head = pad_to(title_txt, inner_w - dw(path_txt) - 1) .. " " .. path_txt
+    local hrow = add_line(head)
+    hl[#hl + 1] = { hrow, 0, dw(title_txt), "Title" }
+    hl[#hl + 1] = { hrow, dw(head) - dw(path_txt), dw(head), "Comment" }
+    add_line("")
+
+    local item_first_row
+    if rail_mode then
+        local vis_last = math.min(#items, st.scroll + page - 1)
+        local rows = math.max(#cats, vis_last - st.scroll + 1)
+        item_first_row = #lines + 1
+        for i = 1, rows do
+            local left = ""
+            if cats[i] then
+                local mark = (st.focus == "cat" and i == st.cat_idx) and "▸ " or "  "
+                left = mark .. cats[i].cat
+                if st.focus == "cat" and i == st.cat_idx then
+                    hl[#hl + 1] = { #lines + 1, 1, 1 + dw(mark) + dw(cats[i].cat), "PmenuSel" }
+                end
+            end
+            local item_str = ""
+            local idx = st.scroll + i - 1
+            local item = items[idx]
+            if item then
+                local mark = (st.focus == "items" and idx == st.item_idx) and "▸ " or "  "
+                local val = format_value(item, cat.section)
+                local dot = is_modified(item, cat.section) and " ●" or ""
+                local val_w = math.max(10, pane_w - label_w - 4 - (dot ~= "" and 2 or 0))
+                item_str = string.format("%s%s %s%s", mark, pad_to(item.label, label_w), pad_to(val, val_w), dot)
+                item_str = truncate_to(item_str, pane_w)
+                if idx == st.item_idx and st.focus == "items" then
+                    hl[#hl + 1] = { #lines + 1, 1 + rail_w + 3, 1 + rail_w + 3 + dw(item_str), "CursorLine" }
+                end
+            end
+            add_line(string.format(" %s │ %s", pad_to(left, rail_w), item_str))
+        end
+        if st.scroll > 1 and lines[item_first_row] then
+            lines[item_first_row] = lines[item_first_row]:gsub("│", "▲", 1)
+        end
+        if vis_last < #items and lines[item_first_row + rows - 1] then
+            local r = item_first_row + rows - 1
+            lines[r] = lines[r]:gsub("│", "▼", 1)
+        end
+    else
+        local tabs = {}
+        local tab_spans = {}
+        local acc = 1
+        for i, c in ipairs(cats) do
+            local t = (i == st.cat_idx) and ("[ " .. c.cat .. " ]") or ("  " .. c.cat .. "  ")
+            table.insert(tabs, t)
+            table.insert(tab_spans, { acc, acc + dw(t), i == st.cat_idx })
+            acc = acc + dw(t) + 1
+        end
+        local tabrow = add_line(" " .. pad_to(table.concat(tabs, " "), inner_w - 1))
+        for _, sp in ipairs(tab_spans) do
+            if sp[3] then
+                hl[#hl + 1] = { tabrow, sp[1], sp[2], "PmenuSel" }
+            end
+        end
+        add_line("")
+        item_first_row = #lines + 1
+        local vis_last = math.min(#items, st.scroll + page - 1)
+        for idx = st.scroll, vis_last do
+            local item = items[idx]
+            local mark = (st.focus == "items" and idx == st.item_idx) and "▸ " or "  "
+            local val = format_value(item, cat.section)
+            local dot = is_modified(item, cat.section) and " ●" or ""
+            local val_w = math.max(10, pane_w - label_w - 4 - (dot ~= "" and 2 or 0))
+            local s = string.format("%s%s %s%s", mark, pad_to(item.label, label_w), pad_to(val, val_w), dot)
+            s = truncate_to(s, pane_w)
+            local row = add_line(" " .. s)
+            if idx == st.item_idx and st.focus == "items" then
+                hl[#hl + 1] = { row, 1, 1 + dw(s), "CursorLine" }
+            end
+        end
+        if st.scroll > 1 and lines[item_first_row] then
+            lines[item_first_row] = "▲ " .. lines[item_first_row]:sub(3)
+        end
+        if vis_last < #items and lines[#lines] then
+            lines[#lines] = "▼ " .. lines[#lines]:sub(3)
+        end
+    end
+    st._item_first_row = item_first_row
+    st._rail_mode = rail_mode
+    st._rail_w = rail_w
+
+    add_line("")
+    local sel_item = items[st.item_idx]
+    local detail = ""
+    if sel_item then
+        detail = cat.cat .. " · " .. sel_item.label .. " = " .. format_value(sel_item, cat.section)
+        if sel_item.hint then
+            detail = detail .. "  (" .. sel_item.hint .. ")"
+        end
+        if is_modified(sel_item, cat.section) then
+            detail = detail .. "  ● modified (r resets)"
+        end
+    end
+    local drow = add_line("  " .. truncate_to(detail, inner_w - 2))
+    hl[#hl + 1] = { drow, 0, -1, "Comment" }
+    local help = st.focus == "cat" and "Tab/l/right items · j/k category · q/Esc close · changes save instantly"
+        or "j/k move · h/l/Enter change · e type · r reset · Tab categories · q/Esc close"
+    local hrow2 = add_line("  " .. truncate_to(help, inner_w - 2))
+    hl[#hl + 1] = { hrow2, 0, -1, "Comment" }
 
     vim.bo[st.buf].modifiable = true
     vim.api.nvim_buf_set_lines(st.buf, 0, -1, false, lines)
     vim.bo[st.buf].modifiable = false
     vim.api.nvim_buf_clear_namespace(st.buf, st.ns, 0, -1)
     for _, h in ipairs(hl) do
-        local row = h[1] - 1
-        local len = #lines[h[1]]
-        local col1 = h[3] == -1 and len or math.min(h[3], len)
-        pcall(vim.api.nvim_buf_set_extmark, st.buf, st.ns, row, h[2], {
-            end_col = col1,
-            hl_group = h[4],
-            priority = 10,
-        })
+        local line = lines[h[1]] or ""
+        local col0 = byte_for_display_col(line, math.min(h[2], dw(line)))
+        local col1
+        if h[3] == -1 then
+            col1 = #line
+        else
+            col1 = byte_for_display_col(line, math.min(h[3], dw(line)))
+        end
+        if col1 > col0 then
+            pcall(vim.api.nvim_buf_set_extmark, st.buf, st.ns, h[1] - 1, col0, {
+                end_col = col1,
+                hl_group = h[4],
+                priority = 10,
+            })
+        end
     end
 
-    -- Cursor follows focus.
-    local crow, ccol
+    local crow
     if st.focus == "cat" then
-        crow, ccol = st.cat_idx + 2, 1
+        crow = rail_mode and (st.cat_idx + 2) or 3
     else
-        crow, ccol = st.item_idx + 2, left_w + 4
+        crow = item_first_row + (st.item_idx - st.scroll)
     end
     crow = math.max(1, math.min(crow, #lines))
-    pcall(vim.api.nvim_win_set_cursor, st.win, { crow, ccol })
+    pcall(vim.api.nvim_win_set_cursor, st.win, { crow, 0 })
 end
 
 local function adjust(st, dir)
@@ -565,10 +718,15 @@ function M.open()
         cat_idx = 1,
         item_idx = 1,
         focus = "cat",
+        scroll = 1,
         ns = vim.api.nvim_create_namespace("mlamkadm_settings"),
     }
     local width = math.min(104, vim.o.columns - 4)
-    local rows = math.max(#st.cats, #st.cats[1].items) + 6
+    local max_items = 0
+    for _, c in ipairs(st.cats) do
+        max_items = math.max(max_items, #c.items)
+    end
+    local rows = math.max(#st.cats, max_items) + 8
     local height = math.min(rows, vim.o.lines - 4)
     st.buf = vim.api.nvim_create_buf(false, true)
     vim.bo[st.buf].buftype = "nofile"
@@ -601,6 +759,37 @@ function M.open()
     local function clamp_items()
         st.item_idx = math.max(1, math.min(st.item_idx, #st.cats[st.cat_idx].items))
     end
+    map("<MouseLeft>", function()
+        local m = vim.fn.getmousepos()
+        if m.winid ~= st.win then
+            return
+        end
+        local row = m.row
+        if st._rail_mode and m.column <= (st._rail_w or 0) + 2 then
+            local ci = row - 2
+            if ci >= 1 and st.cats[ci] then
+                st.cat_idx = ci
+                st.item_idx = 1
+                st.scroll = 1
+                st.focus = "cat"
+                render(st)
+            end
+            return
+        end
+        if st._item_first_row and row >= st._item_first_row then
+            local cat = st.cats[st.cat_idx]
+            local idx = st.scroll + (row - st._item_first_row)
+            if idx >= 1 and idx <= #cat.items then
+                if st.focus == "items" and st.item_idx == idx then
+                    adjust(st, 1)
+                else
+                    st.item_idx = idx
+                    st.focus = "items"
+                end
+                render(st)
+            end
+        end
+    end)
     map("q", close_ui)
     map("<Esc>", close_ui)
     map("<Tab>", function()
