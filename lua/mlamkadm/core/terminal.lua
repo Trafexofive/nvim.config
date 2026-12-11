@@ -68,6 +68,7 @@ local terminals = {}
 local next_id = 1
 local last_active_id = nil
 local bar_timer = nil
+local ensure_restored
 local live_cache = {}
 local live_fetching = false
 
@@ -525,31 +526,56 @@ end
 --- a D.live_sessions() snapshot shared by the caller (restore passes one
 --- map for all terms instead of forking 'termd list' per terminal).
 local function ensure_daemon_session(term, live_map)
-    local name = term.session or session_name(term)
-    term.session = name
-    local live = live_map and live_map[name] or D.live_sessions()[name]
-    if live and live.alive then
-        term.session_alive = true
-        return true
+    if term._ensuring then
+        return term.session_alive == true
     end
-    -- First migration from the old native journal: a shell that had a TUI in
-    -- the foreground restores that TUI instead of a bare shell.
-    local cmd = term.restore_cmd or (is_shell_cmd(term.cmd) and "" or term.cmd)
-    term.restore_cmd = nil
-    -- Size the PTY like the float it will be shown in (the attach client
-    -- re-sizes on attach, but a TUI started at lines-4 misrenders first).
-    local rows, cols = effective_dims(term)
-    local out = D.create(name, term.cwd or vim.fn.getcwd(), cmd, rows, cols)
-    if out:find("OK", 1, true) then
-        term.session_alive = true
-        if live_map then
-            live_map[name] = { alive = true }
+    term._ensuring = true
+    local ok, result = pcall(function()
+        local name = term.session or session_name(term)
+        term.session = name
+        local map = live_map or D.live_sessions()
+        if map == nil then
+            vim.wait(300)
+            map = D.live_sessions()
         end
-        return true
+        if map == nil then
+            -- Daemon unreachable: NEVER create blind. CREATE replaces the
+            -- session in the daemon and kills its process group — that is
+            -- how a live pi session got destroyed on a slow LIST reply.
+            term.session_alive = false
+            return false
+        end
+        local live = map[name]
+        if live and live.alive then
+            term.session_alive = true
+            return true
+        end
+        -- First migration from the old native journal: a shell that had a TUI in
+        -- the foreground restores that TUI instead of a bare shell.
+        local cmd = term.restore_cmd or (is_shell_cmd(term.cmd) and "" or term.cmd)
+        term.restore_cmd = nil
+        -- Size the PTY like the float it will be shown in (the attach client
+        -- re-sizes on attach, but a TUI started at lines-4 misrenders first).
+        local rows, cols = effective_dims(term)
+        local out = D.create(name, term.cwd or vim.fn.getcwd(), cmd, rows, cols)
+        if out and out:find("OK", 1, true) then
+            term.session_alive = true
+            if live_map then
+                live_map[name] = { alive = true }
+            end
+            return true
+        end
+        local map2 = D.live_sessions()
+        live = map2 and map2[name]
+        term.session_alive = live ~= nil and live.alive or false
+        return term.session_alive
+    end)
+    term._ensuring = false
+    if not ok then
+        term.session_alive = false
+        return false
     end
-    live = D.live_sessions()[name]
-    term.session_alive = live ~= nil and live.alive or false
-    return term.session_alive
+    return result
 end
 
 local function spawn(term)
@@ -644,8 +670,11 @@ on_term_exit = function(id, gen, code)
     end
     term.last_exit = code
     term.attached = false
-    local live = D.live_sessions()[term.session]
-    term.session_alive = live ~= nil and live.alive or false
+    local live_map = D.live_sessions()
+    if live_map then
+        local live = live_map[term.session]
+        term.session_alive = live ~= nil and live.alive or false
+    end
     if not term.session_alive then
         term.dead = true
     end
@@ -1037,6 +1066,7 @@ end
 
 --- <C-t>: strict toggle of the LAST-ACTIVE terminal.
 function M.toggle_last_active()
+    ensure_restored()
     local cur_win = vim.api.nvim_get_current_win()
 
     -- Workspace view: hide only when it is the focused window; otherwise
@@ -1090,6 +1120,7 @@ end
 
 --- <leader>tz: strict toggle of the project's PRIMARY terminal.
 function M.open_primary()
+    ensure_restored()
     local term = get_term_by_key("primary")
     if not term then
         term = M.create_term(vim.o.shell, { key = "primary", title = "Terminal" })
@@ -1129,7 +1160,18 @@ local function adjacent_id(ids, cur, dir)
     return ids[(idx % n) + 1]
 end
 
+--- If the deferred restore has not run for this cwd yet (user pulled a
+--- terminal up during the startup window), run it now. Idempotent via
+--- the _restored_cwd guard inside restore_session.
+ensure_restored = function()
+    local cwd = vim.fn.fnamemodify(vim.fn.getcwd(), ":p"):gsub("/+$", "")
+    if M._restored_cwd ~= cwd then
+        pcall(M.restore_session)
+    end
+end
+
 local function cycle_registry(dir)
+    ensure_restored()
     local cur = visible_id()
     if not cur then
         local ws_name = visible_ws()
@@ -1687,10 +1729,14 @@ function M.restore_session()
         return
     end
 
+    if M._restoring then
+        return
+    end
     W.set_project(cwd)
     if not W.has_journal() then
         return
     end
+    M._restoring = true
     M._restored_cwd = cwd
 
     D.start()
@@ -1698,6 +1744,17 @@ function M.restore_session()
     -- restart, re-running the captured foreground command (e.g. btop).
     D.restore("nvim-" .. vim.fn.sha256(cwd):sub(1, 8) .. "-")
     local live = D.live_sessions()
+    if live == nil then
+        vim.wait(300)
+        live = D.live_sessions()
+    end
+    if live == nil then
+        -- Daemon unreachable: abort without creating anything blind;
+        -- unmark so the next toggle retries the whole restore.
+        M._restored_cwd = nil
+        M._restoring = false
+        return
+    end
 
     local seen = {}
     for _, t in pairs(terminals) do
@@ -1749,6 +1806,7 @@ function M.restore_session()
     if open_id then
         last_active_id = open_id
     end
+    M._restoring = false
 end
 
 --- Close views without touching processes (dashboard / session switch).
@@ -1824,7 +1882,7 @@ function M.setup(opts)
     -- termd owns the processes; the UI journal is saved on exit. No periodic
     -- buffer snapshots, no foreground probing from the editor.
     D.start()
-    live_cache = D.live_sessions()
+    live_cache = D.live_sessions() or {}
 
     -- Keep the winbar's running-program info fresh while floats are open
     -- (foreground changes inside shells are invisible to the editor).

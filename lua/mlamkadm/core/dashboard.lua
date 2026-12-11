@@ -86,6 +86,11 @@ local function define_hl()
         DashKey = "Constant",
         DashVal = "String",
         DashStrip = "CursorLine",
+        DashOk = "String",
+        DashArt1 = "Title",
+        DashArt2 = "String",
+        DashArt3 = "Function",
+        DashArt4 = "Constant",
     }
     for name, target in pairs(links) do
         pcall(vim.api.nvim_set_hl, 0, name, { link = target })
@@ -93,6 +98,10 @@ local function define_hl()
     local cur = vim.api.nvim_get_hl(0, { name = "CursorLine", link = false })
     pcall(vim.api.nvim_set_hl, 0, "DashSel", { bg = cur.bg, fg = cur.fg, bold = true })
     pcall(vim.api.nvim_set_hl, 0, "DashStripBg", { bg = cur.bg })
+    local pmenu = vim.api.nvim_get_hl(0, { name = "Pmenu", link = false })
+    if pmenu.bg then
+        pcall(vim.api.nvim_set_hl, 0, "DashPanel", { bg = pmenu.bg })
+    end
 end
 
 -- ----------------------------------------------------------------------------
@@ -250,27 +259,51 @@ local function short_fg(fg)
     return prog
 end
 
+local function terminals_from(live, cwd)
+    local out = {}
+    if not live then
+        return out
+    end
+    -- Only this project's sessions: nvim-<sha256(cwd)[:8]>-<ws>-<key>
+    local prefix = "nvim-" .. vim.fn.sha256(cwd):sub(1, 8) .. "-"
+    for name, s in pairs(live) do
+        if name:sub(1, #prefix) == prefix then
+            local rest = name:sub(#prefix + 1)
+            local disp = rest:match("^[^%-]+%-(.+)$") or rest
+            table.insert(out, {
+                key = disp,
+                running = short_fg(s.fg),
+                size = s.alive and s.size or "dead",
+            })
+        end
+    end
+    table.sort(out, function(a, b)
+        return a.key < b.key
+    end)
+    return out
+end
+
 local function snapshot()
-    local snap = { branch = git_branch(), cwd = vim.fn.getcwd(), terminals = {}, recent = {} }
+    local snap = {
+        branch = git_branch(),
+        cwd = vim.fn.getcwd(),
+        terminals = {},
+        recent = {},
+        dirty = (function()
+            local co = vim.fn.system({ "git", "-C", vim.fn.getcwd(), "status", "--porcelain" })
+            if vim.v.shell_error ~= 0 then
+                return -1
+            end
+            local n = 0
+            for _ in co:gmatch("[^\n]+") do
+                n = n + 1
+            end
+            return n
+        end)(),
+    }
     local ok, D = pcall(require, "mlamkadm.core.termd")
     if ok then
-        -- Only this project's sessions: nvim-<sha256(cwd)[:8]>-<ws>-<key>
-        local prefix = "nvim-" .. vim.fn.sha256(snap.cwd):sub(1, 8) .. "-"
-        local live = D.live_sessions()
-        for name, s in pairs(live) do
-            if name:sub(1, #prefix) == prefix then
-                local rest = name:sub(#prefix + 1)
-                local disp = rest:match("^[^%-]+%-(.+)$") or rest
-                table.insert(snap.terminals, {
-                    key = disp,
-                    running = short_fg(s.fg),
-                    size = s.alive and s.size or "dead",
-                })
-            end
-        end
-        table.sort(snap.terminals, function(a, b)
-            return a.key < b.key
-        end)
+        snap.terminals = terminals_from(D.live_sessions(), snap.cwd)
     end
     local home = vim.fn.expand("~")
     for i, f in ipairs(vim.v.oldfiles or {}) do
@@ -285,14 +318,38 @@ end
 -- ----------------------------------------------------------------------------
 -- Render
 -- ----------------------------------------------------------------------------
+local ART_INK_W = nil
+local function art_ink_width()
+    if ART_INK_W then
+        return ART_INK_W
+    end
+    local w = 0
+    if ART then
+        for _, frame in ipairs(ART.frames) do
+            for _, l in ipairs(frame) do
+                local lw = dw(l)
+                if lw > w then
+                    w = lw
+                end
+            end
+        end
+    end
+    ART_INK_W = w
+    return w
+end
+
+local ART_BANDS = { "DashArt1", "DashArt2", "DashArt3", "DashArt4" }
+
 local function render()
     if not st or not vim.api.nvim_buf_is_valid(st.buf) then
         return
     end
     local cols = vim.o.columns
+    local margin = 2
+    local content_w = math.max(20, cols - margin * 2)
     local wide = cols >= 112
-    local menu_w = wide and 46 or math.min(52, cols - 6)
-    local art_w = ART and 56 or 0
+    local menu_w = wide and 46 or math.min(52, content_w)
+    local insp_w = wide and (content_w - menu_w - 3) or 0
 
     local lines = {}
     local hl = {}
@@ -303,69 +360,103 @@ local function render()
     local function span(row, c0, c1, group)
         hl[#hl + 1] = { row, c0, c1, group }
     end
+    local mp = string.rep(" ", margin)
 
-    -- Header strip: accent bar + title left, project·branch·clock right.
+    -- Header (cortex topbar pattern): title + subtitle, mode/clock right.
     local clock = os.date("%H:%M")
-    local proj = vim.fn.fnamemodify(vim.fn.getcwd(), ":t")
-    local right_txt = proj
+    local proj = trunc_to(vim.fn.fnamemodify(vim.fn.getcwd(), ":~"), 40)
+    local subtitle = "bespoke config · " .. proj
     if st.snap.branch ~= "" then
-        right_txt = right_txt .. " · " .. st.snap.branch
+        subtitle = subtitle .. " · " .. st.snap.branch
     end
-    right_txt = right_txt .. " · " .. clock
-    local title_txt = " NEOVIM"
-    local hrow = add("▌" .. pad_to(title_txt, math.max(1, cols - dw(right_txt) - 3)) .. " " .. right_txt)
-    span(hrow, 0, -1, "DashStripBg")
-    span(hrow, 0, 1, "DashAccent")
-    span(hrow, 1, 1 + dw(title_txt), "DashTitle")
-    span(hrow, cols - dw(right_txt) - 1, cols - 1, "DashDim")
+    local title_txt = "NEOVIM"
+    local h1 = add(mp .. "▌ " .. title_txt)
+    span(h1, margin, margin + 1, "DashAccent")
+    span(h1, margin + 2, margin + 2 + dw(title_txt), "DashTitle")
+    local h1full = lines[h1] .. string.rep(" ", math.max(0, cols - dw(lines[h1]) - dw(clock) - margin)) .. clock
+    lines[h1] = h1full
+    span(h1, dw(h1full) - dw(clock), dw(h1full), "DashDim")
+    local h2 = add(mp .. "  " .. subtitle)
+    span(h2, 0, dw(lines[h2]), "DashDim")
 
-    -- Hairline.
-    local rule = add(string.rep("─", cols))
-    span(rule, 0, -1, "DashDim")
+    -- Chips row: live dot + terminal count + daemon.
+    local nterm = #st.snap.terminals
+    local chip = mp .. "  ● live"
+    local crow = add(chip .. "   " .. nterm .. " terminals via termd")
+    span(crow, margin + 2, margin + 3, "DashOk")
+    span(crow, 0, dw(lines[crow]), "DashDim")
+    span(crow, margin + 2, margin + 3, "DashOk")
+
+    -- Section rule with embedded label.
+    local label = " start "
+    local rule = mp .. "──" .. label .. string.rep("─", math.max(0, content_w - 2 - dw(label)))
+    local rrow = add(trunc_to(rule, cols - margin))
+    span(rrow, 0, dw(lines[rrow]), "DashDim")
     add("")
 
-    -- Animated ASCII art (timer rewrites this range in place).
+    -- Animated ASCII art, centred by ink width, band-coloured.
     st.art_top = #lines + 1
-    st.art_pad = math.max(0, math.floor((cols - art_w) / 2))
+    local ink_w = art_ink_width()
+    st.art_pad = math.max(0, math.floor((cols - ink_w) / 2))
     local frame = (ART and ART.frames[st.frame]) or { "✧ neovim" }
-    for _, l in ipairs(frame) do
-        local row = add(string.rep(" ", st.art_pad) .. l)
-        span(row, st.art_pad, st.art_pad + dw(l), "DashArt")
+    for i, l in ipairs(frame) do
+        if l ~= "" then
+            local row = add(string.rep(" ", st.art_pad) .. l)
+            span(row, st.art_pad, st.art_pad + dw(l), ART_BANDS[((i - 1) % 4) + 1])
+        else
+            add("")
+        end
     end
     add("")
 
-    -- Body: menu (+ inspector when wide).
-    local menu_first = #lines + 1
-    local insp_lines = {}
-    if wide then
-        insp_lines[#insp_lines + 1] = "SESSION"
-        insp_lines[#insp_lines + 1] = "cwd      " .. trunc_to(st.snap.cwd, 30)
-        insp_lines[#insp_lines + 1] = "branch   " .. (st.snap.branch ~= "" and st.snap.branch or "—")
-        insp_lines[#insp_lines + 1] = "terminals"
-        if #st.snap.terminals == 0 then
-            insp_lines[#insp_lines + 1] = "  (none via termd)"
-        else
-            for _, t in ipairs(st.snap.terminals) do
-                local run = t.running ~= "" and t.running or "shell"
-                insp_lines[#insp_lines + 1] = "  " .. trunc_to(t.key .. " · " .. run .. " · " .. t.size, 32)
-            end
+    -- Inspector content (wide: side panel; narrow: below the menu).
+    local insp = {}
+    local function iadd(s)
+        insp[#insp + 1] = s
+    end
+    iadd("SESSION")
+    iadd("cwd       " .. trunc_to(st.snap.cwd, insp_w ~= 0 and (insp_w - 10) or 40))
+    iadd("branch    " .. (st.snap.branch ~= "" and st.snap.branch or "—"))
+    iadd("terminals")
+    if #st.snap.terminals == 0 then
+        iadd("  (none this project)")
+    else
+        for _, t in ipairs(st.snap.terminals) do
+            local run = t.running ~= "" and t.running or "shell"
+            iadd("  " .. t.key .. " · " .. run .. " · " .. t.size)
         end
-        insp_lines[#insp_lines + 1] = ""
-        insp_lines[#insp_lines + 1] = "RECENT"
-        if #st.snap.recent == 0 then
-            insp_lines[#insp_lines + 1] = "  (none)"
-        else
-            for _, f in ipairs(st.snap.recent) do
-                insp_lines[#insp_lines + 1] = "  " .. trunc_to(f, 32)
-            end
+    end
+    iadd("")
+    iadd("")
+    local dirty = st.snap.dirty
+    iadd("SYSTEM")
+    iadd("editor  nvim " .. vim.version().major .. "." .. vim.version().minor .. "." .. vim.version().patch)
+    iadd(
+        "git     "
+            .. (dirty == nil and "—" or dirty < 0 and "—" or dirty == 0 and "clean" or (dirty .. " dirty files"))
+    )
+    iadd("termd   " .. #st.snap.terminals .. " sessions in this project")
+    iadd("")
+    iadd("RECENT")
+    if #st.snap.recent == 0 then
+        iadd("  (none)")
+    else
+        for _, f in ipairs(st.snap.recent) do
+            iadd("  " .. f)
         end
     end
 
-    local rows = math.max(#ITEMS, #insp_lines)
-    for i = 1, rows do
+    -- Body: flat panels fill the remaining window height (no dead
+    -- space around a floating list).
+    local menu_first = #lines + 1
+    local total_rows = #ITEMS
+    if wide then
+        total_rows = math.max(total_rows, #insp, vim.o.lines - #lines - 3)
+    end
+    for i = 1, total_rows do
+        local row = #lines + 1
         local item = ITEMS[i]
         local left = ""
-        local row = #lines + 1
         if item then
             local sel = i == st.sel
             local accent = sel and "▌" or " "
@@ -375,30 +466,44 @@ local function render()
             left = string.format("%s%s%s %s", accent, icon, pad_to(item.label, math.max(8, label_w)), key_txt)
             left = trunc_to(left, menu_w)
             if sel then
-                span(row, 0, dw(left), "DashSel")
-                span(row, 0, 1, "DashAccent")
+                span(row, margin, margin + dw(left), "DashSel")
+                span(row, margin, margin + 1, "DashAccent")
+            else
+                span(row, margin, margin + dw(left), "DashPanel")
             end
-            span(row, dw(left) - dw(key_txt), dw(left), "DashKey")
+            span(row, margin + dw(left) - dw(key_txt), margin + dw(left), "DashKey")
+        else
+            span(row, margin, margin + menu_w, "DashPanel")
         end
-        local line = pad_to(left, menu_w)
+        local line = mp .. pad_to(left, menu_w)
         if wide then
-            local insp = insp_lines[i] or ""
-            line = line .. " │ " .. insp
-            if insp_lines[i] then
-                span(row, menu_w + 3, menu_w + 3 + dw(insp), i == 1 and "DashTitle" or "DashVal")
-            end
+            local insp_line = insp[i] or ""
+            local trunc_w = insp_w
+            insp_line = trunc_to(insp_line, trunc_w)
+            span(row, margin + menu_w + 3, margin + menu_w + 3 + dw(insp_line), i == 1 and "DashTitle" or "DashDim")
+            line = line .. " │ " .. insp_line
         end
         add(line)
     end
     st.menu_first = menu_first
 
+    if not wide then
+        add("")
+        local srow = add(mp .. "SESSION")
+        span(srow, 0, dw(lines[srow]), "DashTitle")
+        for i = 2, math.min(#insp, 8) do
+            local l = add(mp .. trunc_to(insp[i], content_w))
+            span(l, 0, dw(lines[l]), "DashDim")
+        end
+    end
+
     add("")
-    -- Footer bar: accent + hints left, clock right.
-    local hints = "j/k navigate · Enter run · single-key shortcuts · mouse wheel/click · q quit"
-    local frow = add("▌ " .. pad_to(hints, math.max(1, cols - dw(clock) - 4)) .. " " .. clock)
-    span(frow, 0, -1, "DashStripBg")
-    span(frow, 0, 1, "DashAccent")
-    span(frow, 1, 1 + dw(hints), "DashDim")
+    -- Footer: hints left, counters right (cortex footer pattern).
+    local hints = "j/k navigate · Enter run · single-key shortcuts · wheel/click · q quit"
+    local fright = nterm .. " terminals · " .. clock
+    local ftext = mp .. "  " .. trunc_to(hints, math.max(10, cols - dw(fright) - 6))
+    local frow = add(pad_to(ftext, math.max(0, cols - dw(fright) - margin)) .. fright)
+    span(frow, 0, dw(lines[frow]), "DashDim")
 
     vim.bo[st.buf].modifiable = true
     vim.api.nvim_buf_set_lines(st.buf, 0, -1, false, lines)
@@ -416,7 +521,9 @@ local function render()
             })
         end
     end
-    pcall(vim.api.nvim_win_set_cursor, 0, { math.min(menu_first + st.sel - 1, #lines), 0 })
+    if vim.api.nvim_get_current_buf() == st.buf then
+        pcall(vim.api.nvim_win_set_cursor, 0, { math.min(menu_first + st.sel - 1, #lines), 0 })
+    end
 end
 
 local function redraw_art()
@@ -473,14 +580,23 @@ function M.open()
     vim.bo[buf].bufhidden = "wipe"
     vim.bo[buf].swapfile = false
     vim.bo[buf].filetype = "mlamkadm-dashboard"
-    vim.cmd("enew")
-    vim.api.nvim_win_set_buf(0, buf)
-    vim.wo[0].number = false
-    vim.wo[0].relativenumber = false
-    vim.wo[0].signcolumn = "no"
-    vim.wo[0].wrap = false
-    vim.wo[0].list = false
-    vim.wo[0].cursorline = false
+    -- (window targeting happens below, before first render)
+    -- Target the main (non-float) window: if the user already pulled up
+    -- a terminal float during startup, dashboard must not replace its
+    -- buffer (that is how a running session got visually buried).
+    local target_win = 0
+    local cur_cfg = vim.api.nvim_win_get_config(0)
+    if cur_cfg.relative ~= "" then
+        for _, w in ipairs(vim.api.nvim_list_wins()) do
+            if vim.api.nvim_win_get_config(w).relative == "" then
+                target_win = w
+                break
+            end
+        end
+    end
+    if target_win ~= 0 then
+        vim.api.nvim_set_current_win(target_win)
+    end
 
     st = {
         buf = buf,
@@ -489,7 +605,21 @@ function M.open()
         tick = 0,
         ns = vim.api.nvim_create_namespace("mlamkadm_dashboard"),
         snap = snapshot(),
+        branch_at = vim.uv.now(),
     }
+    if target_win ~= 0 then
+        vim.api.nvim_win_set_buf(target_win, buf)
+    else
+        vim.cmd("enew")
+        vim.api.nvim_win_set_buf(0, buf)
+    end
+    vim.wo[0].number = false
+    vim.wo[0].relativenumber = false
+    vim.wo[0].signcolumn = "no"
+    vim.wo[0].wrap = false
+    vim.wo[0].list = false
+    vim.wo[0].cursorline = false
+
     render()
 
     local map = function(lhs, fn)
@@ -569,8 +699,20 @@ function M.open()
                 end
                 st.tick = st.tick + 1
                 if st.tick % 22 == 0 then
-                    st.snap = snapshot()
-                    render()
+                    -- Async refresh: never fork+wait on the timer path.
+                    local okD, D = pcall(require, "mlamkadm.core.termd")
+                    if okD then
+                        D.live_sessions_async(function(map)
+                            if map and st then
+                                st.snap.terminals = terminals_from(map, st.snap.cwd)
+                                if vim.uv.now() - (st.branch_at or 0) > 30000 then
+                                    st.snap.branch = git_branch()
+                                    st.branch_at = vim.uv.now()
+                                end
+                                render()
+                            end
+                        end)
+                    end
                 else
                     -- 33fps source at ~11 ticks/s: advance 3 frames/tick.
                     for _ = 1, 2 do
@@ -606,8 +748,11 @@ function M.setup()
             local lines = vim.api.nvim_buf_get_lines(buf, 0, 1, false)
             if #lines <= 1 and (lines[1] or "") == "" then
                 vim.defer_fn(function()
-                    -- Only if still on the empty startup buffer.
-                    if vim.api.nvim_get_current_buf() == buf then
+                    -- Only if still on the empty startup buffer in a
+                    -- non-float window (user may have pulled a terminal
+                    -- up during the startup window; never hijack it).
+                    local cfg = vim.api.nvim_win_get_config(0)
+                    if vim.api.nvim_get_current_buf() == buf and cfg.relative == "" then
                         M.open()
                     end
                 end, 50)

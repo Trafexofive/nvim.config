@@ -18,13 +18,13 @@ end
 local function run(args)
     local ok, obj = pcall(vim.system, args, { text = true })
     if not ok or not obj then
-        return ""
+        return nil
     end
     local ok2, res = pcall(function()
         return obj:wait(3000)
     end)
     if not ok2 or not res then
-        return ""
+        return nil
     end
     return res.stdout or ""
 end
@@ -74,20 +74,24 @@ end
 --- name -> { pid, alive, size, fg } (fg base64-decoded; "" when the shell
 --- itself is foreground)
 function M.live_sessions()
-    return parse_list(run({ bin(), "list" }))
+    local out = run({ bin(), "list" })
+    if out == nil then
+        return nil
+    end
+    return parse_list(out)
 end
 
 --- Async variant: cb(map) scheduled on the main loop. Never blocks.
 function M.live_sessions_async(cb)
     local ok, obj = pcall(vim.system, { bin(), "list" }, { text = true }, function(res)
-        local map = parse_list(res and res.stdout or "")
+        local map = res and res.stdout and parse_list(res.stdout) or nil
         vim.schedule(function()
             cb(map)
         end)
     end)
     if not ok then
         vim.schedule(function()
-            cb({})
+            cb(nil)
         end)
     end
     return ok
