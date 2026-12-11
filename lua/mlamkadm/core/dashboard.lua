@@ -345,24 +345,33 @@ end
 -- ----------------------------------------------------------------------------
 -- Render
 -- ----------------------------------------------------------------------------
-local ART_INK_W = nil
-local function art_ink_width()
-    if ART_INK_W then
-        return ART_INK_W
+local ART_INK_BOUNDS = nil
+-- Bounding box of actual ink across all frames, so centering is by
+-- where the art *is*, not by the (mostly empty) crop rectangle.
+local function art_ink_bounds()
+    if ART_INK_BOUNDS then
+        return ART_INK_BOUNDS[1], ART_INK_BOUNDS[2]
     end
-    local w = 0
+    local mn, mx = nil, 0
     if ART then
         for _, frame in ipairs(ART.frames) do
             for _, l in ipairs(frame) do
-                local lw = dw(l)
-                if lw > w then
-                    w = lw
+                local first = l:find("[^%s]")
+                if first then
+                    -- display col of first non-space char (ascii spaces only here)
+                    local last = #l:gsub("%s+$", "")
+                    if not mn or first - 1 < mn then
+                        mn = first - 1
+                    end
+                    if last > mx then
+                        mx = last
+                    end
                 end
             end
         end
     end
-    ART_INK_W = w
-    return w
+    ART_INK_BOUNDS = { mn or 0, mx }
+    return ART_INK_BOUNDS[1], ART_INK_BOUNDS[2]
 end
 
 local ART_BANDS = { "DashArt1", "DashArt2", "DashArt3", "DashArt4" }
@@ -423,8 +432,9 @@ local function render()
 
     -- Animated ASCII art, centred by ink width, band-coloured.
     st.art_top = #lines + 1
-    local ink_w = art_ink_width()
-    st.art_pad = math.max(0, math.floor((cols - ink_w) / 2))
+    local ink_min, ink_max = art_ink_bounds()
+    local ink_w = ink_max - ink_min
+    st.art_pad = math.max(0, math.floor((cols - ink_w) / 2) - ink_min)
     local frame = (ART and ART.frames[st.frame]) or { "✧ neovim" }
     for i, l in ipairs(frame) do
         if l ~= "" then
@@ -580,7 +590,7 @@ local function redraw_art()
     -- panel + per-band art colors every frame.
     pcall(vim.api.nvim_buf_clear_namespace, st.buf, st.ns, top - 1, top - 1 + #frame)
     local pad = st.art_pad or 0
-    local ink_w = ART_INK_W or 60
+    local ink_w = ART_INK_BOUNDS and (ART_INK_BOUNDS[2] - ART_INK_BOUNDS[1]) or 60
     for i, l in ipairs(padded) do
         local row0 = top + i - 2
         pcall(vim.api.nvim_buf_set_extmark, st.buf, st.ns, row0, math.max(0, pad - 2), {
