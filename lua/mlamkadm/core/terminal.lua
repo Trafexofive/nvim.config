@@ -400,12 +400,13 @@ local function render_bar(term, active_id)
         right = trunc_disp(right, math.max(12, winw - dots_w - 6))
     end
 
-    -- Single bar background across the whole winbar (dots left,
-    -- info right), as originally designed.
+    -- Bar background only behind the node/tab cluster (left); the
+    -- fill and the right-hand info stay on the plain float bg.
+    local left = string.format("%%#%s#  %s %%*%%#NormalFloat#", config.bar_hl, bar)
     if right ~= "" then
-        return string.format("%%#%s#  %s %%= %s %%*", config.bar_hl, bar, right)
+        return left .. "%= %#TerminalBarInfo# " .. right .. " %*"
     end
-    return string.format("%%#%s#  %s %%*", config.bar_hl, bar)
+    return left .. " %*"
 end
 
 local function refresh_bars_inner()
