@@ -323,9 +323,8 @@ local function schema()
                 {
                     key = "close_key",
                     label = "Toggle key",
-                    type = "enum",
-                    values = { "<C-t>", "<C-g>", "<F12>" },
-                    hint = "rebinds live",
+                    type = "keybind",
+                    desc = "Key that toggles/hides the terminal popup. Activate, then press the combo to bind. Esc cancels.",
                 },
                 {
                     key = "restore",
@@ -574,10 +573,175 @@ local function value_group(item, val)
     return "SettingsValEnum"
 end
 
+-- Items visible under the current search filter (all categories share
+-- the same shape: st.item_idx indexes into this filtered list).
+local function vis_items(st)
+    local cat = st.cats[st.cat_idx]
+    local q = (st.filter or ""):lower()
+    local out = {}
+    for _, it in ipairs(cat.items) do
+        local hay = (it.label .. " " .. it.key .. " " .. (it.hint or "") .. " " .. (it.desc or "")):lower()
+        if q == "" or hay:find(q, 1, true) then
+            out[#out + 1] = it
+        end
+    end
+    return out
+end
+
+local function slider_str(item, val, val_str, width)
+    local mn, mx, cur
+    if item.type == "percent" then
+        mn, mx, cur = 0, 1, val
+    else
+        mn, mx, cur = item.min or 0, item.max or 100, val
+    end
+    local bar_w = math.min(12, math.max(6, math.floor((width or 20) / 3)))
+    local span = mx - mn
+    local frac = span > 0 and math.max(0, math.min(1, (cur - mn) / span)) or 0
+    local pos = math.floor(frac * (bar_w - 1) + 0.5)
+    local chars = {}
+    for i = 0, bar_w - 1 do
+        if i == pos then
+            chars[#chars + 1] = "●"
+        elseif i < pos then
+            chars[#chars + 1] = "━"
+        else
+            chars[#chars + 1] = "─"
+        end
+    end
+    return table.concat(chars) .. " " .. val_str
+end
+
+-- Render one control's value the way inkcell-settings does: segmented
+-- chips for small enums, chevrons for larger ones, sliders for ranged
+-- numbers, pills for bools, keycap brackets for keybinds.
+local function control_str(item, section, selected, width)
+    local val = item_value(item, section)
+    local vs = format_value(item, section)
+    if item.type == "bool" then
+        return val and "● on" or "○ off"
+    elseif item.type == "keybind" then
+        return "[ " .. tostring(val) .. " ]"
+    elseif item.type == "percent" or item.type == "number" then
+        return slider_str(item, val, vs, width or 24)
+    elseif item.type == "enum" or item.type == "theme" then
+        local opts = item.theme and theme_values() or item.values
+        if opts and #opts <= 4 then
+            local chips = {}
+            local total = 0
+            for _, o in ipairs(opts) do
+                local disp = o == val and ("[ " .. format_value(item, section) .. " ]") or tostring(o)
+                if o ~= val then
+                    disp = " " .. tostring(o) .. " "
+                end
+                chips[#chips + 1] = disp
+                total = total + dw(disp) + 1
+            end
+            if not width or total <= width then
+                return table.concat(chips, " ")
+            end
+        end
+        if selected then
+            return "‹ " .. vs .. " ›"
+        end
+        return vs
+    end
+    return vs
+end
+
+-- Tiny geometry mock for the terminal.style preview.
+local function style_mock(style, w)
+    local top = "╭" .. string.rep("─", math.max(2, w - 2)) .. "╮"
+    local bot = "╰" .. string.rep("─", math.max(2, w - 2)) .. "╯"
+    local mid = "│" .. string.rep(" ", math.max(0, w - 2)) .. "│"
+    if style == "fullscreen" then
+        return { top, mid, mid, mid, bot }
+    elseif style == "bottom" then
+        local bar = string.rep("─", w)
+        return { "", "", bar, mid, bot }
+    elseif style == "right" then
+        local seg = "│" .. string.rep(" ", 6)
+        return { seg, seg, seg, seg, seg }
+    elseif style == "left" then
+        local seg = string.rep(" ", 6) .. "│"
+        return { seg, seg, seg, seg, seg }
+    end
+    local bw = math.max(8, math.floor(w * 0.55))
+    local btop = "╭" .. string.rep("─", bw - 2) .. "╮"
+    local bmid = "│ terminal" .. string.rep(" ", math.max(0, bw - 11)) .. "│"
+    local bbot = "╰" .. string.rep("─", bw - 2) .. "╯"
+    local pad = string.rep(" ", math.max(0, math.floor((w - bw) / 2)))
+    return { "", pad .. btop, pad .. bmid, pad .. bbot, "" }
+end
+
+local function wrap_text(s, width)
+    local out = {}
+    local line = ""
+    for word in s:gmatch("%S+") do
+        local cand = line == "" and word or (line .. " " .. word)
+        if dw(cand) > width and line ~= "" then
+            out[#out + 1] = line
+            line = word
+        else
+            line = cand
+        end
+    end
+    if line ~= "" then
+        out[#out + 1] = line
+    end
+    return out
+end
+
+local function default_str(item, section)
+    local dv = item_default(item, section)
+    if item.type == "bool" then
+        return dv and "on" or "off"
+    elseif item.type == "percent" then
+        return string.format("%d%%", math.floor(dv * 100 + 0.5))
+    end
+    return tostring(dv)
+end
+
+-- Inspector card lines (wide layout): label, key, preview, desc,
+-- default, status, notice. Mirrors inkcell draw_inspector_card.
+local function inspector_lines(st, item, cat, width)
+    local L = {}
+    local function add(s)
+        L[#L + 1] = truncate_to(s, width)
+    end
+    add(item.label)
+    add(cat.section .. "." .. (item.theme and "theme" or item.key))
+    add("")
+    add("PREVIEW")
+    if cat.section == "terminal" and item.key == "style" then
+        for _, l in ipairs(style_mock(M.get("terminal.style"), width)) do
+            add(l)
+        end
+    else
+        add(control_str(item, cat.section, true, width))
+        add("")
+    end
+    add("")
+    local desc = item.desc or item.hint or ""
+    if desc ~= "" then
+        for _, l in ipairs(wrap_text(desc, width)) do
+            add(l)
+        end
+        add("")
+    end
+    add("default: " .. default_str(item, cat.section))
+    add(is_modified(item, cat.section) and "● modified from default" or "default")
+    if st.notice and st.notice ~= "" then
+        add("")
+        add(st.notice)
+    end
+    return L
+end
+
 local function render(st)
     local cats = st.cats
     local cat = cats[st.cat_idx]
-    local items = cat.items
+    local items = vis_items(st)
     local win_w = vim.api.nvim_win_get_width(st.win)
     local win_h = vim.api.nvim_win_get_height(st.win)
     local inner_w = math.max(20, win_w - 2)
@@ -600,6 +764,10 @@ local function render(st)
         label_w = math.max(label_w, dw(it.label))
     end
     local pane_w = inner_w - rail_w - (rail_mode and 3 or 0) - 2
+    local insp_mode = rail_mode and inner_w >= 118
+    if insp_mode then
+        pane_w = pane_w - 33
+    end
     label_w = math.min(label_w, math.max(12, pane_w - 24))
 
     local lines = {}
@@ -616,6 +784,9 @@ local function render(st)
         local keep = math.max(4, avail - 1)
         path_txt = "…" .. path_txt:sub(-keep)
     end
+    if st.searching then
+        path_txt = "/" .. (st.filter or "") .. "_"
+    end
     local head = pad_to(title_txt, inner_w - dw(path_txt) - 1) .. " " .. path_txt
     local hrow = add_line(head)
     hl[#hl + 1] = { hrow, 0, dw(title_txt), "SettingsTitle" }
@@ -625,7 +796,11 @@ local function render(st)
     local item_first_row
     if rail_mode then
         local vis_last = math.min(#items, st.scroll + page - 1)
-        local rows = math.max(#cats, vis_last - st.scroll + 1)
+        local insp = nil
+        if insp_mode and items[st.item_idx] then
+            insp = inspector_lines(st, items[st.item_idx], cat, 30)
+        end
+        local rows = math.max(#cats, vis_last - st.scroll + 1, insp and #insp or 0)
         item_first_row = #lines + 1
         for i = 1, rows do
             local left = ""
@@ -641,9 +816,9 @@ local function render(st)
             local item = items[idx]
             if item then
                 local mark = (st.focus == "items" and idx == st.item_idx) and "▸ " or "  "
-                local val = format_value(item, cat.section)
                 local dot = is_modified(item, cat.section) and " ●" or ""
                 local val_w = math.max(10, pane_w - label_w - 4 - (dot ~= "" and 2 or 0))
+                local val = control_str(item, cat.section, idx == st.item_idx, val_w)
                 item_str = string.format("%s%s %s%s", mark, pad_to(item.label, label_w), pad_to(val, val_w), dot)
                 item_str = truncate_to(item_str, pane_w)
                 if idx == st.item_idx and st.focus == "items" then
@@ -656,7 +831,21 @@ local function render(st)
                     hl[#hl + 1] = { #lines + 1, vstart + val_w, vstart + val_w + 2, "SettingsModified" }
                 end
             end
-            add_line(string.format(" %s │ %s", pad_to(left, rail_w), item_str))
+            if not item and i == 1 and #items == 0 then
+                item_str = "  no matching settings"
+            end
+            local full_line = string.format(" %s │ %s", pad_to(left, rail_w), pad_to(item_str, pane_w))
+            if insp_mode then
+                local il = (insp and insp[i]) or ""
+                full_line = full_line .. " │ " .. il
+                hl[#hl + 1] = {
+                    #lines + 1,
+                    1 + rail_w + 3 + pane_w + 3,
+                    1 + rail_w + 3 + pane_w + 3 + dw(il),
+                    i == 1 and "SettingsTitle" or "Comment",
+                }
+            end
+            add_line(full_line)
         end
         if st.scroll > 1 and lines[item_first_row] then
             lines[item_first_row] = lines[item_first_row]:gsub("│", "▲", 1)
@@ -687,9 +876,9 @@ local function render(st)
         for idx = st.scroll, vis_last do
             local item = items[idx]
             local mark = (st.focus == "items" and idx == st.item_idx) and "▸ " or "  "
-            local val = format_value(item, cat.section)
             local dot = is_modified(item, cat.section) and " ●" or ""
             local val_w = math.max(10, pane_w - label_w - 4 - (dot ~= "" and 2 or 0))
+            local val = control_str(item, cat.section, idx == st.item_idx, val_w)
             local s = string.format("%s%s %s%s", mark, pad_to(item.label, label_w), pad_to(val, val_w), dot)
             s = truncate_to(s, pane_w)
             local row = add_line(" " .. s)
@@ -765,9 +954,87 @@ local function render(st)
     pcall(vim.api.nvim_win_set_cursor, st.win, { crow, 0 })
 end
 
+local function normalize_key(k)
+    if k == "\27" then
+        return nil
+    end
+    local seq = {
+        ["\27[A"] = "<Up>",
+        ["\27[B"] = "<Down>",
+        ["\27[C"] = "<Right>",
+        ["\27[D"] = "<Left>",
+        ["\27[H"] = "<Home>",
+        ["\27[F"] = "<End>",
+        ["\27[Z"] = "<S-Tab>",
+        ["\27OP"] = "<F1>",
+        ["\27OQ"] = "<F2>",
+        ["\27OR"] = "<F3>",
+        ["\27OS"] = "<F4>",
+        ["\27[11~"] = "<F1>",
+        ["\27[12~"] = "<F2>",
+        ["\27[13~"] = "<F3>",
+        ["\27[14~"] = "<F4>",
+        ["\27[15~"] = "<F5>",
+        ["\27[17~"] = "<F6>",
+        ["\27[18~"] = "<F7>",
+        ["\27[19~"] = "<F8>",
+        ["\27[20~"] = "<F9>",
+        ["\27[21~"] = "<F10>",
+        ["\27[23~"] = "<F11>",
+        ["\27[24~"] = "<F12>",
+        ["\27[3~"] = "<Del>",
+        ["\27[5~"] = "<PageUp>",
+        ["\27[6~"] = "<PageDown>",
+    }
+    if seq[k] then
+        return seq[k]
+    end
+    if #k == 1 then
+        local b = k:byte()
+        if b == 13 then
+            return "<CR>"
+        elseif b == 9 then
+            return "<Tab>"
+        elseif b == 32 then
+            return "<Space>"
+        elseif b < 32 then
+            return "<C-" .. string.char(b + 64) .. ">"
+        end
+        return k
+    end
+    return nil
+end
+
+local function capture_keybind(st, item, path)
+    st.notice = "press a key for " .. item.label .. " (Esc cancels)"
+    render(st)
+    local done = false
+    vim.on_key(function(k)
+        if done then
+            return
+        end
+        done = true
+        vim.on_key(nil, st.cap_ns)
+        local norm = normalize_key(k)
+        if norm then
+            M.set(path, norm)
+            st.notice = "bound " .. item.label .. " -> " .. norm
+        else
+            st.notice = "keybind unchanged"
+        end
+        if ui_state == st then
+            render(st)
+        end
+    end, st.cap_ns)
+end
+
 local function adjust(st, dir)
     local cat = st.cats[st.cat_idx]
-    local item = cat.items[st.item_idx]
+    local item = vis_items(st)[st.item_idx]
+    if item and item.type == "keybind" then
+        capture_keybind(st, item, cat.section .. "." .. item.key)
+        return
+    end
     if not item then
         return
     end
@@ -822,9 +1089,51 @@ local function adjust(st, dir)
     end
 end
 
+--- Enter/Space/click-again activation: enum picker for large option
+--- lists, keybind capture for keybind fields, cycle otherwise.
+local function activate(st)
+    local cat = st.cats[st.cat_idx]
+    local item = vis_items(st)[st.item_idx]
+    if not item then
+        return
+    end
+    local path = cat.section .. "." .. item.key
+    if item.type == "keybind" then
+        capture_keybind(st, item, path)
+        return
+    end
+    local values = item.theme and theme_values() or item.values
+    if (item.type == "enum" or item.theme) and values and #values > 4 then
+        local cur = item_value(item, cat.section)
+        vim.ui.select(values, {
+            prompt = item.label,
+            format_item = function(v)
+                return (v == cur and "▸ " or "  ") .. tostring(v)
+            end,
+        }, function(choice)
+            if choice then
+                if item.theme then
+                    local ok, theme = pcall(require, "mlamkadm.core.theme")
+                    if ok then
+                        theme.apply_theme(choice)
+                    end
+                else
+                    M.set(path, choice)
+                end
+                st.notice = "saved " .. item.label .. " = " .. tostring(choice)
+                if ui_state == st then
+                    render(st)
+                end
+            end
+        end)
+        return
+    end
+    adjust(st, 1)
+end
+
 local function edit_value(st)
     local cat = st.cats[st.cat_idx]
-    local item = cat.items[st.item_idx]
+    local item = vis_items(st)[st.item_idx]
     if not item or item.theme then
         return
     end
@@ -835,7 +1144,10 @@ local function edit_value(st)
             return
         end
         local nv
-        if item.type == "bool" then
+        if item.type == "keybind" then
+            local t = vim.trim(input)
+            nv = t ~= "" and t or nil
+        elseif item.type == "bool" then
             nv = input == "on" or input == "true" or input == "1"
         elseif item.type == "enum" then
             for _, v in ipairs(item.values) do
@@ -873,7 +1185,69 @@ local function edit_value(st)
     end)
 end
 
+-- While searching, printable buffer maps (r/e/q/j/k...) must not fire:
+-- vim.on_key returning "" does not reliably suppress them, so suspend
+-- the conflicting buffer-local maps for the duration of the search.
+local SEARCH_CONFLICTS = {
+    "r",
+    "e",
+    "q",
+    "h",
+    "l",
+    "j",
+    "k",
+    "<Tab>",
+    "<S-Tab>",
+    "<CR>",
+    " ",
+    "<Right>",
+    "<Left>",
+    "<Up>",
+    "<Down>",
+    "<MouseWheelDown>",
+    "<MouseWheelUp>",
+    "<MouseLeft>",
+}
+
+local function suspend_maps(st)
+    st._saved_maps = {}
+    for _, m in ipairs(vim.api.nvim_buf_get_keymap(st.buf, "n")) do
+        for _, lhs in ipairs(SEARCH_CONFLICTS) do
+            if m.lhs == lhs then
+                st._saved_maps[lhs] = m
+                pcall(vim.api.nvim_buf_del_keymap, st.buf, "n", lhs)
+            end
+        end
+    end
+end
+
+local function resume_maps(st)
+    if not st._saved_maps then
+        return
+    end
+    for lhs, m in pairs(st._saved_maps) do
+        local opts = { buffer = st.buf, silent = true }
+        if m.desc and m.desc ~= "" then
+            opts.desc = m.desc
+        end
+        if m.callback then
+            vim.keymap.set("n", lhs, m.callback, opts)
+        elseif m.rhs then
+            vim.keymap.set("n", lhs, m.rhs, opts)
+        end
+    end
+    st._saved_maps = nil
+end
+
 local function close_ui()
+    if ui_state then
+        if ui_state.search_ns then
+            vim.on_key(nil, ui_state.search_ns)
+        end
+        if ui_state.cap_ns then
+            vim.on_key(nil, ui_state.cap_ns)
+        end
+    end
     if ui_state and vim.api.nvim_win_is_valid(ui_state.win) then
         vim.api.nvim_win_close(ui_state.win, true)
     end
@@ -894,9 +1268,12 @@ function M.open()
         item_idx = 1,
         focus = "cat",
         scroll = 1,
+        filter = "",
+        searching = false,
+        notice = "",
         ns = vim.api.nvim_create_namespace("mlamkadm_settings"),
     }
-    local width = math.min(104, vim.o.columns - 4)
+    local width = math.min(150, vim.o.columns - 4)
     local max_items = 0
     for _, c in ipairs(st.cats) do
         max_items = math.max(max_items, #c.items)
@@ -928,6 +1305,36 @@ function M.open()
     ui_state = st
     render(st)
 
+    st.search_ns = vim.api.nvim_create_namespace("mlamkadm_settings_search")
+    st.cap_ns = vim.api.nvim_create_namespace("mlamkadm_settings_capture")
+    vim.on_key(function(k)
+        if not ui_state or ui_state ~= st or not st.searching then
+            return
+        end
+        if k == "\27" or k == "\r" or k == "\n" then
+            st.searching = false
+            -- Defer: restoring now would let this same CR/Esc press fire
+            -- the just-restored buffer map (activate/close) immediately.
+            vim.schedule(function()
+                resume_maps(st)
+            end)
+        elseif k == "\127" or k == "\8" then
+            st.filter = (st.filter or ""):sub(1, -2)
+            st.item_idx = 1
+            st.scroll = 1
+        elseif k == "\27[A" then
+            st.item_idx = math.max(1, st.item_idx - 1)
+        elseif k == "\27[B" then
+            st.item_idx = math.min(math.max(1, #vis_items(st)), st.item_idx + 1)
+        elseif #k == 1 and k:byte() >= 32 then
+            st.filter = (st.filter or "") .. k
+            st.item_idx = 1
+            st.scroll = 1
+        end
+        render(st)
+        return ""
+    end, st.search_ns)
+
     local function map(lhs, fn)
         vim.keymap.set("n", lhs, fn, { buffer = st.buf, nowait = true, silent = true })
     end
@@ -954,9 +1361,9 @@ function M.open()
         if st._item_first_row and row >= st._item_first_row then
             local cat = st.cats[st.cat_idx]
             local idx = st.scroll + (row - st._item_first_row)
-            if idx >= 1 and idx <= #cat.items then
+            if idx >= 1 and idx <= #vis_items(st) then
                 if st.focus == "items" and st.item_idx == idx then
-                    adjust(st, 1)
+                    activate(st)
                 else
                     st.item_idx = idx
                     st.focus = "items"
@@ -965,8 +1372,35 @@ function M.open()
             end
         end
     end)
+    map("<MouseWheelDown>", function()
+        st.focus = "items"
+        st.item_idx = math.min(math.max(1, #vis_items(st)), st.item_idx + 2)
+        render(st)
+    end)
+    map("<MouseWheelUp>", function()
+        st.focus = "items"
+        st.item_idx = math.max(1, st.item_idx - 2)
+        render(st)
+    end)
+    local function start_search()
+        suspend_maps(st)
+        st.searching = true
+        st.focus = "items"
+        render(st)
+    end
+    map("/", start_search)
+    map("<C-f>", start_search)
     map("q", close_ui)
-    map("<Esc>", close_ui)
+    map("<Esc>", function()
+        if st.filter ~= nil and st.filter ~= "" then
+            st.filter = ""
+            st.item_idx = 1
+            st.scroll = 1
+            render(st)
+        else
+            close_ui()
+        end
+    end)
     map("<Tab>", function()
         st.focus = st.focus == "cat" and "items" or "cat"
         render(st)
@@ -1028,13 +1462,13 @@ function M.open()
         if st.focus == "cat" then
             st.focus = "items"
         else
-            adjust(st, 1)
+            activate(st)
         end
         render(st)
     end)
     map("<Space>", function()
         if st.focus == "items" then
-            adjust(st, 1)
+            activate(st)
             render(st)
         end
     end)
@@ -1048,7 +1482,10 @@ function M.open()
             return
         end
         local cat = st.cats[st.cat_idx]
-        local item = cat.items[st.item_idx]
+        local item = vis_items(st)[st.item_idx]
+        if not item then
+            return
+        end
         if item.theme then
             local ok, theme = pcall(require, "mlamkadm.core.theme")
             if ok then

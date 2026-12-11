@@ -204,6 +204,33 @@ local ITEMS = {
         end,
     },
     {
+        key = "k",
+        icon = "󰌌",
+        label = "Keybinds",
+        desc = "Search all keybindings",
+        action = function()
+            require("mlamkadm.core.keybinds_menu").open()
+        end,
+    },
+    {
+        key = "T",
+        icon = "",
+        label = "Terminal",
+        desc = "Toggle last-active terminal",
+        action = function()
+            require("mlamkadm.core.terminal").toggle_last_active()
+        end,
+    },
+    {
+        key = "d",
+        icon = "",
+        label = "Deepsearch",
+        desc = "Cortex deepsearch agent",
+        action = function()
+            require("mlamkadm.core.cortex").open_agent("deepsearch")
+        end,
+    },
+    {
         key = ",",
         icon = "󱌣",
         label = "Settings",
@@ -402,6 +429,7 @@ local function render()
     for i, l in ipairs(frame) do
         if l ~= "" then
             local row = add(string.rep(" ", st.art_pad) .. l)
+            span(row, math.max(0, st.art_pad - 2), st.art_pad + ink_w + 2, "DashPanel")
             span(row, st.art_pad, st.art_pad + dw(l), ART_BANDS[((i - 1) % 4) + 1])
         else
             add("")
@@ -486,6 +514,8 @@ local function render()
         add(line)
     end
     st.menu_first = menu_first
+    st._menu_w = menu_w
+    st._insp_term_first = wide and (menu_first + 4) or nil
 
     if not wide then
         add("")
@@ -546,6 +576,26 @@ local function redraw_art()
     vim.bo[st.buf].modifiable = true
     pcall(vim.api.nvim_buf_set_lines, st.buf, top - 1, top - 1 + #frame, false, padded)
     vim.bo[st.buf].modifiable = false
+    -- set_lines destroys extmarks on replaced lines: re-apply backdrop
+    -- panel + per-band art colors every frame.
+    pcall(vim.api.nvim_buf_clear_namespace, st.buf, st.ns, top - 1, top - 1 + #frame)
+    local pad = st.art_pad or 0
+    local ink_w = ART_INK_W or 60
+    for i, l in ipairs(padded) do
+        local row0 = top + i - 2
+        pcall(vim.api.nvim_buf_set_extmark, st.buf, st.ns, row0, math.max(0, pad - 2), {
+            end_col = math.min(#l, pad + ink_w + 2),
+            hl_group = "DashPanel",
+            priority = 5,
+        })
+        if frame[i] ~= "" then
+            pcall(vim.api.nvim_buf_set_extmark, st.buf, st.ns, row0, pad, {
+                end_col = #l,
+                hl_group = ART_BANDS[((i - 1) % 4) + 1],
+                priority = 10,
+            })
+        end
+    end
 end
 
 local function stop_timer()
@@ -667,6 +717,19 @@ function M.open()
     map("<MouseLeft>", function()
         local m = vim.fn.getmousepos()
         if m.winid ~= vim.api.nvim_get_current_win() then
+            return
+        end
+        if st._insp_term_first and m.row >= st._insp_term_first and m.column > (st._menu_w or 0) + 6 then
+            local t = st.snap.terminals[m.row - st._insp_term_first + 1]
+            if t then
+                local T = require("mlamkadm.core.terminal")
+                for _, lt in ipairs(T.list_terminals()) do
+                    if lt.key == t.key then
+                        T.toggle(lt.id)
+                        break
+                    end
+                end
+            end
             return
         end
         local idx = m.row - (st.menu_first or 0) + 1
