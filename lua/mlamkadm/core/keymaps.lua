@@ -33,36 +33,36 @@ map("", "<left>", "<nop>")
 map("", "<right>", "<nop>")
 
 -- Clear search highlighting
-map("n", "<leader>c", ":nohl<CR>")
+map("n", "<leader>c", ":nohl<CR>", { desc = "Clear search highlight" })
 
 -- Better vertical movement - stay centered
-map("n", "n", "nzzzv")
-map("n", "N", "Nzzzv")
+map("n", "n", "nzzzv", { desc = "Next search match (centered)" })
+map("n", "N", "Nzzzv", { desc = "Previous search match (centered)" })
 
 -- Keep visual selection when indenting
-map("v", "<", "<gv")
-map("v", ">", ">gv")
+map("v", "<", "<gv", { desc = "Indent left (keep selection)" })
+map("v", ">", ">gv", { desc = "Indent right (keep selection)" })
 
 -- Window split management
-map("n", "<leader>-", "<cmd>split<cr>")
-map("n", "<leader>=", "<cmd>vsplit<cr>")
+map("n", "<leader>-", "<cmd>split<cr>", { desc = "Split window horizontally" })
+map("n", "<leader>=", "<cmd>vsplit<cr>", { desc = "Split window vertically" })
 
 -- Move between splits. <C-j>/<C-k> are reserved for terminal cycling
 -- (see core/terminal.lua); use <C-w>j / <C-w>k for down/up split nav.
-map("n", "<C-h>", "<C-w>h")
-map("n", "<C-l>", "<C-w>l")
+map("n", "<C-h>", "<C-w>h", { desc = "Focus window left" })
+map("n", "<C-l>", "<C-w>l", { desc = "Focus window right" })
 
 -- Resize splits
-map("n", "<C-Left>", "<cmd>vertical resize -5<cr>")
-map("n", "<C-Right>", "<cmd>vertical resize +5<cr>")
-map("n", "<C-Up>", "<cmd>resize +5<cr>")
-map("n", "<C-Down>", "<cmd>resize -5<cr>")
+map("n", "<C-Left>", "<cmd>vertical resize -5<cr>", { desc = "Window narrower" })
+map("n", "<C-Right>", "<cmd>vertical resize +5<cr>", { desc = "Window wider" })
+map("n", "<C-Up>", "<cmd>resize +5<cr>", { desc = "Window taller" })
+map("n", "<C-Down>", "<cmd>resize -5<cr>", { desc = "Window shorter" })
 
 -- Reload configuration (Shift-R to avoid conflict with snacks recent files)
 map("n", "<leader>R", ":so %<CR>", { desc = "Reload config" })
 
 -- Fast saving
-map("n", "<leader>s", ":w<CR>")
+map("n", "<leader>s", ":w<CR>", { desc = "Save file" })
 
 -- Quit all
 -- Save all buffers, stop background jobs, and quit
@@ -129,9 +129,9 @@ end, { desc = "Save session and return to dashboard" })
 map("n", "<leader>lf", "<cmd>Format<CR>", { desc = "Format buffer (conform/LSP)" })
 
 -- Tab Management
-map("n", "<leader>t", ":tabnew<CR>") -- open new tab
-map("n", "<leader>tc", "<cmd>close<CR>") -- close current tab
-map("n", "<leader>to", ":tabonly<CR>") -- close all other tabs
+map("n", "<leader>t", ":tabnew<CR>", { desc = "New tab" }) -- open new tab
+map("n", "<leader>tc", "<cmd>close<CR>", { desc = "Close tab (note: <leader>t* is also the terminal namespace)" }) -- close current tab
+map("n", "<leader>to", ":tabonly<CR>", { desc = "Close other tabs" }) -- close all other tabs
 
 -- Makefile build command
 map("n", "<leader>mm", "make<CR>", { desc = "Make: Build" })

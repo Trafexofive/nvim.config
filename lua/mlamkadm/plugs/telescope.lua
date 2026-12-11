@@ -30,7 +30,13 @@ return {
         { "<leader>fr", "<cmd>Telescope frecency<cr>", desc = "Recent Files" },
         { "<leader>fu", "<cmd>Telescope undo<cr>", desc = "Undo Tree" },
         { "<leader>fh", "<cmd>Telescope help_tags<cr>", desc = "Help Tags" },
-        { "<leader>fk", "<cmd>Telescope keymaps<cr>", desc = "Key Maps" },
+        {
+            "<leader>fk",
+            function()
+                require("mlamkadm.core.keybinds_menu").open()
+            end,
+            desc = "Keybinds (search all)",
+        },
         { "<leader>fc", "<cmd>Telescope commands<cr>", desc = "Commands" },
         { "<leader>fm", "<cmd>Telescope marks<cr>", desc = "Marks" },
         { "<leader>fo", "<cmd>Telescope oldfiles<cr>", desc = "Recent Files (Old)" },

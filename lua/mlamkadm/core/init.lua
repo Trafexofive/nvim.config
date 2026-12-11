@@ -4,6 +4,7 @@ require("mlamkadm.core.keymaps")
 -- popup style/geometry come from the store, then editor options apply.
 local settings = require("mlamkadm.core.settings")
 settings.setup()
+require("mlamkadm.core.keybinds_menu").setup()
 require("mlamkadm.core.terminal").setup()
 require("mlamkadm.core.title").setup()
 require("mlamkadm.core.visual").setup()
