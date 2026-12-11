@@ -81,7 +81,6 @@ return {
         -- Dashboard (snacks-dashboard.lua merge)
         -- ══════════════════════════════════════════
         dashboard = {
-            enabled = false, -- disconnected: replaced by core.dashboard (preset kept intact)
             autokeys = "", -- Disable autokeys
             preset = {
                 header = nil,

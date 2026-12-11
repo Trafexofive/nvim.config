@@ -121,12 +121,7 @@ function M.close_page()
         if vim.api.nvim_buf_is_valid(current_buf) then
             pcall(vim.api.nvim_buf_delete, current_buf, { force = true })
         end
-        local ok_dash, dash = pcall(require, "mlamkadm.core.dashboard")
-        if ok_dash then
-            dash.open()
-        else
-            pcall(vim.cmd, "Alpha")
-        end
+        pcall(vim.cmd, "Alpha")
     end)
 end
 
