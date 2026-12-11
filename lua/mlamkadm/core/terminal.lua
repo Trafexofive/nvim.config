@@ -309,10 +309,14 @@ local function short_program(cmdline)
         return ""
     end
     local prog = toks[1]:match("([^/]+)$") or toks[1]
-    if #toks > 1 and toks[2]:sub(1, 1) ~= "-" then
-        return trunc_disp(prog .. " " .. toks[2], 24)
+    local parts = { prog }
+    for i = 2, math.min(3, #toks) do
+        if toks[i]:sub(1, 1) == "-" then
+            break
+        end
+        table.insert(parts, toks[i])
     end
-    return prog
+    return trunc_disp(table.concat(parts, " "), 36)
 end
 
 --- What is running in this terminal right now: the daemon-captured
@@ -333,10 +337,12 @@ local function running_label(term)
     return short_program(term.cmd)
 end
 
-local function cwd_label(term)
+-- Git branch per cwd, refreshed async by the poller (never fork in render).
+local branch_cache = {} -- cwd -> { text, at }
+local function branch_label(term)
     local cwd = term.cwd or vim.fn.getcwd()
-    local name = vim.fn.fnamemodify(cwd, ":t")
-    return name == "" and cwd or name
+    local hit = branch_cache[cwd]
+    return hit and hit.text or ""
 end
 
 local function render_bar(term, active_id)
@@ -363,11 +369,20 @@ local function render_bar(term, active_id)
         bar = term._bar_title or config.title
     end
 
-    -- Right segment: key · running program · project dir.
+    -- Right segment: key · running program · git branch · size.
     local shown = active_id and terminals[active_id] or term
     local right = ""
     if shown and shown.key then
-        right = string.format("%s · %s · %s", shown.key, running_label(shown), cwd_label(shown))
+        local parts = { shown.key, running_label(shown) }
+        local br = branch_label(shown)
+        if br ~= "" then
+            table.insert(parts, br)
+        end
+        local live = shown.session and live_cache[shown.session]
+        if live and live.size and live.size ~= "" then
+            table.insert(parts, (live.size:gsub("x", "×")))
+        end
+        right = table.concat(parts, " · ")
         local winw = vim.o.columns
         if shown.win and vim.api.nvim_win_is_valid(shown.win) then
             winw = vim.api.nvim_win_get_width(shown.win)
@@ -413,6 +428,43 @@ local function fetch_live(cb)
     D.live_sessions_async(function(map)
         live_fetching = false
         live_cache = map or {}
+        -- Refresh git branches for visible terminals' cwds (15s TTL).
+        local now = vim.uv.now()
+        local seen_cwd = {}
+        local function consider(cwd)
+            if not cwd or seen_cwd[cwd] then
+                return
+            end
+            seen_cwd[cwd] = true
+            local hit = branch_cache[cwd]
+            if hit and now - hit.at < 15000 then
+                return
+            end
+            branch_cache[cwd] = { text = hit and hit.text or "", at = now }
+            pcall(vim.system, { "git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD" }, { text = true }, function(res)
+                local txt = ""
+                if res and res.code == 0 and res.stdout then
+                    txt = vim.trim(res.stdout)
+                    if txt == "HEAD" then
+                        txt = ""
+                    end
+                end
+                vim.schedule(function()
+                    branch_cache[cwd] = { text = txt, at = vim.uv.now() }
+                    refresh_bars_inner()
+                end)
+            end)
+        end
+        for _, t in pairs(terminals) do
+            if win_valid(t.win) then
+                consider(t.cwd)
+            end
+        end
+        for _, view in pairs(ws_views) do
+            if win_valid(view.win) and view.active_id and terminals[view.active_id] then
+                consider(terminals[view.active_id].cwd)
+            end
+        end
         if cb then
             cb()
         end
