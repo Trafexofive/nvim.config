@@ -288,3 +288,13 @@ map("n", "<leader>yn", function()
         vim.notify("Yanked: " .. path, vim.log.levels.INFO, { title = "Filename Copied", timeout = 1500 })
     end
 end, { desc = "Yank filename of current file" })
+
+-- Inkcell startpage (native TUI, launched in a termd terminal;
+-- actions call back into this nvim over $NVIM)
+vim.api.nvim_create_user_command("Startpage", function()
+    local bin = vim.fn.expand("~/.local/bin/startpage")
+    require("mlamkadm.core.terminal").toggle(bin)
+end, { desc = "Open inkcell startpage" })
+map("n", "<leader>os", function()
+    vim.cmd("Startpage")
+end, { desc = "Open inkcell startpage" })
