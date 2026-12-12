@@ -87,10 +87,28 @@ return {
         vim.api.nvim_create_autocmd("FileType", {
             callback = function(args)
                 local buf = args.buf
+                local ft = vim.bo[buf].filetype
                 if ts_pending[buf] then
                     return
                 end
                 ts_pending[buf] = true
+                -- Visible buffers attach synchronously (no highlight
+                -- crawl-in); hidden restored buffers defer to schedule.
+                local visible = false
+                for _, win in ipairs(vim.api.nvim_list_wins()) do
+                    if vim.api.nvim_win_get_buf(win) == buf then
+                        visible = true
+                        break
+                    end
+                end
+                if visible then
+                    ts_pending[buf] = nil
+                    if ft ~= "smelt" then
+                        pcall(vim.treesitter.start, buf)
+                        vim.bo[buf].indentexpr = "v:lua.require'nvim-treesitter'.indentexpr()"
+                    end
+                    return
+                end
                 vim.schedule(function()
                     ts_pending[buf] = nil
                     if not vim.api.nvim_buf_is_valid(buf) then
