@@ -1,11 +1,6 @@
 -- alpha-nvim - Better dashboard
 -- Zen: Minimal, just the essentials, gruvbox-themed
 return {
-    -- Superseded by the inkcell startpage (core/startpage.lua), which
-    -- autopens on empty startup. Alpha raced that autostart and
-    -- sometimes won (old startup page on screen). Kept for revert:
-    -- flip enabled back to true and remove startpage setup.
-    enabled = false,
     "goolord/alpha-nvim",
     version = "*",
     event = "VeryLazy",

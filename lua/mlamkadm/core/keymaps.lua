@@ -288,8 +288,3 @@ map("n", "<leader>yn", function()
         vim.notify("Yanked: " .. path, vim.log.levels.INFO, { title = "Filename Copied", timeout = 1500 })
     end
 end, { desc = "Yank filename of current file" })
-
--- Inkcell startpage: see core/startpage.lua (autostart + :Startpage)
-map("n", "<leader>os", function()
-    require("mlamkadm.core.startpage").open()
-end, { desc = "Open inkcell startpage" })

@@ -81,7 +81,6 @@ return {
         -- Dashboard (snacks-dashboard.lua merge)
         -- ══════════════════════════════════════════
         dashboard = {
-            enabled = false, -- superseded by inkcell startpage (core/startpage.lua)
             autokeys = "", -- Disable autokeys
             preset = {
                 header = nil,
