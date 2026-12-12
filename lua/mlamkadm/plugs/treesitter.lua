@@ -78,15 +78,32 @@ return {
         end
 
         -- Enable highlighting + indentation via nvim 0.12 built-ins.
+        -- Scheduled (not synchronous): session restore fires FileType for
+        -- every restored buffer back-to-back; a synchronous start() per
+        -- buffer (parser load + full parse on the main loop) froze input
+        -- for ~0.5s during the restore burst. Scheduled callbacks let
+        -- queued keys process between attaches.
+        local ts_pending = {}
         vim.api.nvim_create_autocmd("FileType", {
             callback = function(args)
-                local ft = vim.bo[args.buf].filetype
-                if ft == "smelt" then
+                local buf = args.buf
+                if ts_pending[buf] then
                     return
-                end -- no grammar yet
-                pcall(vim.treesitter.start, args.buf)
-                -- Indentation is provided by nvim-treesitter main via indentexpr().
-                vim.bo[args.buf].indentexpr = "v:lua.require'nvim-treesitter'.indentexpr()"
+                end
+                ts_pending[buf] = true
+                vim.schedule(function()
+                    ts_pending[buf] = nil
+                    if not vim.api.nvim_buf_is_valid(buf) then
+                        return
+                    end
+                    local ft = vim.bo[buf].filetype
+                    if ft == "smelt" then
+                        return
+                    end -- no grammar yet
+                    pcall(vim.treesitter.start, buf)
+                    -- Indentation is provided by nvim-treesitter main via indentexpr().
+                    vim.bo[buf].indentexpr = "v:lua.require'nvim-treesitter'.indentexpr()"
+                end)
             end,
         })
 
