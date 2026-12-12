@@ -2,7 +2,7 @@ return {
     "nvim-treesitter/nvim-treesitter",
     branch = "main", -- nvim 0.12 requires the rewritten main branch (master is frozen/broken)
     build = ":TSUpdate",
-    lazy = false,
+    event = { "BufReadPost", "BufNewFile" }, -- defer parsers module (~90ms) until first buffer
     dependencies = {
         "nvim-lua/plenary.nvim",
         { "nvim-treesitter/nvim-treesitter-textobjects", branch = "main" },

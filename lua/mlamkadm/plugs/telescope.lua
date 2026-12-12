@@ -1,7 +1,7 @@
 return {
     "nvim-telescope/telescope.nvim",
     tag = "0.1.5",
-    event = "VeryLazy", -- Lazy load for better startup time
+    cmd = "Telescope", -- load on first use only (keys also trigger); VeryLazy here cost ~150ms of startup churn
     dependencies = {
         "nvim-lua/plenary.nvim",
         "jonarrien/telescope-cmdline.nvim",
