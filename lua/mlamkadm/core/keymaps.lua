@@ -289,12 +289,7 @@ map("n", "<leader>yn", function()
     end
 end, { desc = "Yank filename of current file" })
 
--- Inkcell startpage (native TUI, launched in a termd terminal;
--- actions call back into this nvim over $NVIM)
-vim.api.nvim_create_user_command("Startpage", function()
-    local bin = vim.fn.expand("~/.local/bin/startpage")
-    require("mlamkadm.core.terminal").toggle(bin)
-end, { desc = "Open inkcell startpage" })
+-- Inkcell startpage: see core/startpage.lua (autostart + :Startpage)
 map("n", "<leader>os", function()
-    vim.cmd("Startpage")
+    require("mlamkadm.core.startpage").open()
 end, { desc = "Open inkcell startpage" })

@@ -1724,17 +1724,19 @@ end
 -- ----------------------------------------------------------------------------
 function M.save_session()
     for _, term in pairs(terminals) do
-        W.upsert_terminal({
-            key = term.key,
-            cmd = term.cmd,
-            recipe = term.cmd,
-            cwd = term.cwd,
-            ws = term.ws,
-            session = term.session,
-            position = term.opts.position,
-            title = term.opts.title,
-            is_open = term.open,
-        })
+        if term.key ~= "startpage" then
+            W.upsert_terminal({
+                key = term.key,
+                cmd = term.cmd,
+                recipe = term.cmd,
+                cwd = term.cwd,
+                ws = term.ws,
+                session = term.session,
+                position = term.opts.position,
+                title = term.opts.title,
+                is_open = term.open,
+            })
+        end
     end
     if last_active_id and terminals[last_active_id] then
         W.set_last_active_terminal(terminals[last_active_id].key)
