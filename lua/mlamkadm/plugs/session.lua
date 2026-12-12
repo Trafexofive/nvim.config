@@ -7,6 +7,11 @@ return {
         require("auto-session").setup({
             log_level = "error",
             auto_save_enabled = true,
+            -- MUST stay false: our terminal buffers spawn lazily, so a
+            -- freshly restored session looks "blank" (unnamed dashboard
+            -- only) and the plugin would DELETE its session file on the
+            -- autosave that precedes every session switch.
+            auto_delete_empty_sessions = false,
             auto_restore_enabled = true, -- Auto restore enabled
             auto_session_suppress_dirs = {
                 "~/",
