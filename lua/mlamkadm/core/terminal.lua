@@ -518,6 +518,7 @@ end
 -- ----------------------------------------------------------------------------
 local on_term_exit
 local hide_term_window
+local show_term_float
 
 --- Stable termd session name for this instance.
 local function session_name(term)
@@ -700,6 +701,28 @@ on_term_exit = function(id, gen, code)
         local live = live_map[term.session]
         term.session_alive = live ~= nil and live.alive or false
     end
+    -- Relay died but the daemon session lives (server dropped the client
+    -- on queue overflow / attach-replace): reattach instead of vanishing.
+    if term.session_alive and not term.killing and win_valid(term.win) then
+        local now = vim.uv.now()
+        if not term._reattach_at or now - term._reattach_at > 10000 then
+            term._reattach_at = now
+            term._reattach_n = 0
+        end
+        term._reattach_n = (term._reattach_n or 0) + 1
+        if term._reattach_n <= 3 then
+            local id2 = id
+            vim.schedule(function()
+                local t2 = terminals[id2]
+                if t2 and not t2.killing and t2.session_alive then
+                    if spawn(t2) then
+                        show_term_float(t2, true)
+                    end
+                end
+            end)
+            return
+        end
+    end
     if not term.session_alive then
         term.dead = true
     end
@@ -823,7 +846,7 @@ hide_term_window = function(term)
     term.open = false
 end
 
-local function show_term_float(term, stay_normal)
+show_term_float = function(term, stay_normal)
     -- Session liveness is not enough: the buffer is an attach client. If it
     -- is not attached, (re)attach (which replays the daemon's colored ring).
     if not is_attached(term) then
