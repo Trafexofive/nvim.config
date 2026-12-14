@@ -71,7 +71,7 @@ return {
         {
             "<leader>un",
             function()
-                require("snacks").notify.clean()
+                require("notify").dismiss()
             end,
             desc = "Clear Notifications",
         },
@@ -81,7 +81,7 @@ return {
         -- Dashboard (snacks-dashboard.lua merge)
         -- ══════════════════════════════════════════
         dashboard = {
-            autokeys = "", -- Disable autokeys
+            enabled = false, -- Alpha owns the startup screen (see plugs/alpha.lua); two dashboards fight over VimEnter
             preset = {
                 header = nil,
                 keys = {
