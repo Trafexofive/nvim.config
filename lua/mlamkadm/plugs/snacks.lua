@@ -81,7 +81,6 @@ return {
         -- Dashboard (snacks-dashboard.lua merge)
         -- ══════════════════════════════════════════
         dashboard = {
-            enabled = false, -- Alpha owns the startup screen (see plugs/alpha.lua); two dashboards fight over VimEnter
             preset = {
                 header = nil,
                 keys = {

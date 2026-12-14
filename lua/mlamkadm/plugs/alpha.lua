@@ -31,7 +31,7 @@ return {
                 on_press = function()
                     vim.cmd("enew")
                 end,
-                opts = { hl = "AlphaButton", hl_shortcut = "AlphaShortcut" },
+                opts = { shortcut = "e", hl = "AlphaButton", hl_shortcut = "AlphaShortcut" },
             },
             { type = "padding", val = 1 },
             {
@@ -40,7 +40,7 @@ return {
                 on_press = function()
                     vim.cmd("SessionRestore")
                 end,
-                opts = { hl = "AlphaButton", hl_shortcut = "AlphaShortcut" },
+                opts = { shortcut = "r", hl = "AlphaButton", hl_shortcut = "AlphaShortcut" },
             },
             { type = "padding", val = 1 },
             {
@@ -49,7 +49,7 @@ return {
                 on_press = function()
                     require("mlamkadm.core.terminal").kill_all_workspaces()
                 end,
-                opts = { hl = "AlphaButton", hl_shortcut = "AlphaShortcut" },
+                opts = { shortcut = "k", hl = "AlphaButton", hl_shortcut = "AlphaShortcut" },
             },
             { type = "padding", val = 2 },
             { type = "text", val = "◆", opts = { position = "center", hl = "AlphaIcon" } },
