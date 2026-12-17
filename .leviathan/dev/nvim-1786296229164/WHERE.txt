@@ -1,0 +1,4 @@
+cortex dev dump
+dir=/home/mlamkadm/.config/nvim/.cortex/dev/nvim-1786296229164
+agent=default
+session=nvim-1786296229164

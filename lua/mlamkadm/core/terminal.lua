@@ -661,6 +661,23 @@ local function spawn(term)
     vim.keymap.set("t", "<C-Esc>", function()
         vim.api.nvim_feedkeys(string.char(28) .. string.char(14), "n", false)
     end, { noremap = true, silent = true, buffer = term.buf, desc = "Terminal normal mode" })
+    -- Cycle the terminal group from terminal mode. <C-S-j>/<C-S-k> need the
+    -- kitty keyboard protocol (or modifyOtherKeys) to arrive distinctly;
+    -- plain <C-j>/<C-k> stay with the shell.
+    local function cycle_from_term(dir)
+        if dir == "prev" then
+            M.cycle_prev()
+        else
+            M.cycle_next()
+        end
+        vim.cmd("startinsert")
+    end
+    vim.keymap.set({ "t", "i" }, "<C-S-j>", function()
+        cycle_from_term("prev")
+    end, { noremap = true, silent = true, buffer = term.buf, desc = "Terminal: Prev pane" })
+    vim.keymap.set({ "t", "i" }, "<C-S-k>", function()
+        cycle_from_term("next")
+    end, { noremap = true, silent = true, buffer = term.buf, desc = "Terminal: Next pane" })
     return true
 end
 
