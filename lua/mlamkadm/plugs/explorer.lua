@@ -208,6 +208,7 @@ return {
             },
             nesting_rules = {},
             filesystem = {
+                bind_to_cwd = true,
                 filtered_items = {
                     visible = false,
                     hide_dotfiles = false,
@@ -312,6 +313,48 @@ return {
                     },
                 },
             },
+        })
+
+        -- :cd .. / :lcd / :tcd must re-root every open Neo-tree filesystem
+        -- window to the new cwd. Explicit fallback on top of bind_to_cwd
+        -- (floats/sidebar in any position).
+        vim.api.nvim_create_autocmd("DirChanged", {
+            group = vim.api.nvim_create_augroup("NeoTreeFollowCwd", { clear = true }),
+            pattern = "*",
+            callback = function()
+                local cwd = (vim.v.event and vim.v.event.cwd) or vim.fn.getcwd()
+                if not cwd or cwd == "" then
+                    cwd = vim.fn.getcwd()
+                end
+                local norm = vim.fn.fnamemodify(cwd, ":p"):gsub("/+$", "")
+                if norm == "" then
+                    norm = "/"
+                end
+                vim.schedule(function()
+                    local ok_m, manager = pcall(require, "neo-tree.sources.manager")
+                    if not ok_m or not manager._for_each_state then
+                        return
+                    end
+                    local ok_r, renderer = pcall(require, "neo-tree.ui.renderer")
+                    local ok_f, fs = pcall(require, "neo-tree.sources.filesystem")
+                    if not (ok_r and ok_f) then
+                        return
+                    end
+                    manager._for_each_state("filesystem", function(state)
+                        if not renderer.window_exists(state) then
+                            return
+                        end
+                        local sp = (state.path or ""):gsub("/+$", "")
+                        if sp == "" then
+                            sp = "/"
+                        end
+                        if sp ~= norm then
+                            fs.navigate(state, norm)
+                        end
+                    end)
+                end)
+            end,
+            desc = "NeoTree: follow :cd/:lcd/:tcd cwd changes",
         })
 
         -- Sidebar (persistent, non-float) reveal of the current file.
