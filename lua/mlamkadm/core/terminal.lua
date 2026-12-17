@@ -380,7 +380,7 @@ end
 local function render_bar(term, active_id)
     local ids = {}
     for id, t in pairs(terminals) do
-        if (term.ws and t.ws == term.ws) or (not term.ws and not t.ws) then
+        if (term.ws and t.ws == term.ws) or (not term.ws and not t.ws and in_current_project(t)) then
             table.insert(ids, id)
         end
     end
@@ -1821,8 +1821,14 @@ end
 -- Persistence (UI journal + termd state)
 -- ----------------------------------------------------------------------------
 function M.save_session()
+    -- Only this project's terminals belong in this project's journal.
+    -- Previously every registry entry was upserted, so switching cwd wrote
+    -- other projects' terminals (with foreign sessions/cwds) into the
+    -- current journal; they showed as extra winbar dots that navigation
+    -- (project-scoped) could never reach.
+    local proj = norm_cwd(W.project())
     for _, term in pairs(terminals) do
-        if term.key ~= "startpage" then
+        if term.key ~= "startpage" and in_current_project(term) then
             W.upsert_terminal({
                 key = term.key,
                 cmd = term.cmd,
@@ -1834,6 +1840,12 @@ function M.save_session()
                 title = term.opts.title,
                 is_open = term.open,
             })
+        end
+    end
+    -- Drop foreign records already polluting this project's journal.
+    for _, rec in ipairs(W.journal_terminals()) do
+        if rec.cwd and norm_cwd(rec.cwd) ~= proj then
+            pcall(W.remove_terminal, rec.key)
         end
     end
     if last_active_id and terminals[last_active_id] then
@@ -1898,7 +1910,10 @@ function M.restore_session()
     local entries = W.journal_terminals()
     local restored = {}
     for _, rec in ipairs(entries) do
-        if rec.key and rec.key ~= "" and not seen[rec.key] then
+        local rec_proj = rec.cwd and norm_cwd(rec.cwd) or nil
+        if rec_proj and rec_proj ~= norm_cwd(cwd) then
+            pcall(W.remove_terminal, rec.key)
+        elseif rec.key and rec.key ~= "" and not seen[rec.key] then
             local term = M.create_term(rec.cmd, {
                 key = rec.key,
                 cwd = rec.cwd,
