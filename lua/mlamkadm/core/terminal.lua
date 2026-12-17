@@ -653,31 +653,48 @@ local function spawn(term)
     vim.b[term.buf].mlamkadm_term_key = term.key
     vim.b[term.buf].mlamkadm_term_ws = term.ws
 
-    -- Terminal mode: only the close key and C-Esc are special. Everything
-    -- else reaches the shell (C-j/C-k/C-n/C-d stay shell keys).
+    -- Terminal-mode specials: close key, C-Esc (leave terminal mode), C-d
+    -- (kill this terminal node), and C-S-j/C-S-k (cycle from terminal mode).
+    -- Plain C-j/C-k/C-n stay with the shell in terminal mode; normal mode
+    -- gets C-j/C-k cycling below.
+    local km = { noremap = true, silent = true, buffer = term.buf }
     vim.keymap.set("t", config.close_key, function()
         M.toggle(term.id)
-    end, { noremap = true, silent = true, buffer = term.buf, desc = "Hide terminal" })
+    end, km)
     vim.keymap.set("t", "<C-Esc>", function()
         vim.api.nvim_feedkeys(string.char(28) .. string.char(14), "n", false)
-    end, { noremap = true, silent = true, buffer = term.buf, desc = "Terminal normal mode" })
-    -- Cycle the terminal group from terminal mode. <C-S-j>/<C-S-k> need the
-    -- kitty keyboard protocol (or modifyOtherKeys) to arrive distinctly;
-    -- plain <C-j>/<C-k> stay with the shell.
+    end, km)
+    -- C-d kills the current terminal node in terminal mode too.
+    vim.keymap.set("t", "<C-d>", function()
+        M.kill_current()
+    end, km)
+    -- Normal-mode maps live on the buffer as well so cycling/kill works in
+    -- terminal-normal regardless of global map ordering or terminal protocol.
+    vim.keymap.set("n", "<C-j>", function()
+        M.cycle_prev()
+    end, km)
+    vim.keymap.set("n", "<C-k>", function()
+        M.cycle_next()
+    end, km)
+    vim.keymap.set("n", "<C-d>", function()
+        M.kill_current()
+    end, km)
     local function cycle_from_term(dir)
         if dir == "prev" then
             M.cycle_prev()
         else
             M.cycle_next()
         end
-        vim.cmd("startinsert")
+        if vim.api.nvim_get_mode().mode ~= "t" then
+            vim.cmd("startinsert")
+        end
     end
     vim.keymap.set({ "t", "i" }, "<C-S-j>", function()
         cycle_from_term("prev")
-    end, { noremap = true, silent = true, buffer = term.buf, desc = "Terminal: Prev pane" })
+    end, km)
     vim.keymap.set({ "t", "i" }, "<C-S-k>", function()
         cycle_from_term("next")
-    end, { noremap = true, silent = true, buffer = term.buf, desc = "Terminal: Next pane" })
+    end, km)
     return true
 end
 
@@ -714,10 +731,25 @@ on_term_exit = function(id, gen, code)
     term.last_exit = code
     term.attached = false
     local live_map = D.live_sessions()
-    if live_map then
+    if live_map == nil then
+        term._exit_retry = (term._exit_retry or 0) + 1
+        if term._exit_retry <= 2 then
+            local rid = id
+            local rgen = gen
+            vim.defer_fn(function()
+                local t2 = terminals[rid]
+                if t2 and t2.gen == rgen and not t2.killing then
+                    on_term_exit(rid, rgen, code)
+                end
+            end, 200)
+            return
+        end
+        term.session_alive = false
+    else
         local live = live_map[term.session]
         term.session_alive = live ~= nil and live.alive or false
     end
+    term._exit_retry = nil
     -- Relay died but the daemon session lives (server dropped the client
     -- on queue overflow / attach-replace): reattach instead of vanishing.
     if term.session_alive and not term.killing and win_valid(term.win) then
@@ -741,31 +773,53 @@ on_term_exit = function(id, gen, code)
         end
     end
     if not term.session_alive then
+        -- Natural exit (shell EOF via C-d, exit command, command finished):
+        -- remove the terminal node outright -- close float, drop buffer,
+        -- delete registry/journal node so its winbar dot disappears.
         term.dead = true
+        term.killing = true
+        term.gen = (term.gen or 0) + 1
+        if win_valid(term.win) then
+            pcall(vim.api.nvim_win_close, term.win, false)
+        end
+        term.win = nil
+        term.open = false
+        if buf_valid(term.buf) then
+            pcall(vim.api.nvim_buf_delete, term.buf, { force = true })
+        end
+        term.buf = nil
+        terminals[id] = nil
+        pcall(W.remove_terminal, term.key)
+        pcall(M.save_session)
+        if last_active_id == id then
+            last_active_id = nil
+        end
+        for name, view in pairs(ws_views) do
+            if view.active_id == id then
+                local next_id = nil
+                for other_id, other in pairs(terminals) do
+                    if other.ws == name and other_id ~= id and is_attached(other) then
+                        next_id = other_id
+                        break
+                    end
+                end
+                view.active_id = next_id
+                if next_id and win_valid(view.win) then
+                    vim.api.nvim_win_set_buf(view.win, terminals[next_id].buf)
+                elseif win_valid(view.win) then
+                    pcall(vim.api.nvim_win_close, view.win, false)
+                    view.win = nil
+                end
+            end
+        end
+        refresh_bars()
+        return
     end
     if win_valid(term.win) then
         pcall(vim.api.nvim_win_close, term.win, false)
         term.win = nil
     end
     term.open = false
-    for name, view in pairs(ws_views) do
-        if view.active_id == id then
-            local next_id = nil
-            for other_id, other in pairs(terminals) do
-                if other.ws == name and other_id ~= id and is_attached(other) then
-                    next_id = other_id
-                    break
-                end
-            end
-            view.active_id = next_id
-            if next_id and win_valid(view.win) then
-                vim.api.nvim_win_set_buf(view.win, terminals[next_id].buf)
-            elseif win_valid(view.win) then
-                pcall(vim.api.nvim_win_close, view.win, false)
-                view.win = nil
-            end
-        end
-    end
     refresh_bars()
 end
 
@@ -1330,6 +1384,10 @@ function M.kill_current()
     end
 
     local target = visible_id() or last_active_id
+    if not target or not terminals[target] then
+        local ids0 = registered_ids("global")
+        target = ids0[1]
+    end
     if not target or not terminals[target] then
         vim.notify("No terminal to kill", vim.log.levels.INFO)
         return
