@@ -14,6 +14,12 @@ return {
             highlight = { "Function", "Label" },
         },
         exclude = {
+            buftypes = {
+                "terminal",
+                "nofile",
+                "quickfix",
+                "prompt",
+            },
             filetypes = {
                 "help",
                 "alpha",
